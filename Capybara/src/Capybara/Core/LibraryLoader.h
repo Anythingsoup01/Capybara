@@ -28,10 +28,11 @@ private:
   void LoadSymbolsIntoClasses();
 
   // Internal DWARF recursive helpers
+  MemberVisibility ParseAccessibility(Dwarf_Die die, bool isStruct) const;
   void ParseAllDwarfClasses();
   void CollectClassesRecursive(Dwarf_Die die, Dwarf_Die cu_die, std::unordered_map<std::string, ClassLayoutInfo>& classes) const;
   ClassLayoutInfo ParseClassDie(Dwarf_Die class_die) const;
-  MemberInfo ParseMemberDie(Dwarf_Die member_die) const;
+  MemberInfo ParseMemberDie(Dwarf_Die member_die, bool isStruct) const;
   bool IsUserDefinedDie(Dwarf_Die die, Dwarf_Die cu_die) const;
   Dwarf_Die FindDieByOffset(Dwarf_Off offset, Dwarf_Bool is_info) const;
   bool GetTypeByteSize(Dwarf_Die die, Dwarf_Bool is_info, Dwarf_Unsigned &out_size) const;

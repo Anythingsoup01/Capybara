@@ -11,7 +11,6 @@
 
 namespace Capybara {
 
-
 // Metadata structs
 struct SymbolInfo {
   std::string Name;
@@ -22,11 +21,19 @@ struct SymbolInfo {
   unsigned char Type;
 };
 
+enum class MemberVisibility {
+    Public,
+    Protected,
+    Private,
+    Implicit // Fallback based on class vs struct if attribute is absent
+};
+
 struct MemberInfo {
   std::string Name;
   std::string TypeName;
   uint64_t ByteOffset = 0;
   uint64_t SizeInBytes = 0;
+  MemberVisibility Visibility;
 };
 
 struct BaseClassInfo {
@@ -43,6 +50,7 @@ struct ClassLayoutInfo {
   std::vector<BaseClassInfo> BaseClasses;
   std::vector<MemberInfo> Members;
   std::vector<SymbolInfo> MethodSymbols;
+  MemberVisibility Visibility;
 };
 
 // Reflection Structs
@@ -53,11 +61,13 @@ struct FieldInfo {
   uint64_t ByteOffset;
   uint64_t SizeInBytes;
   std::vector<uint8_t> DefaultValue;
+  MemberVisibility Visibility;
 };
 
 struct MethodInfo {
   std::string Name;
   void *SymbolPointer = nullptr; // resolved by dlsym
+  MemberVisibility Visibility;
 };
 
 struct CapyObject {
@@ -66,6 +76,7 @@ struct CapyObject {
   std::vector<BaseClassInfo> BaseClasses;
   std::vector<FieldInfo> Fields;
   std::vector<MethodInfo> Methods;
+  MemberVisibility Visibility;
 
   // NOT TO BE USED EXTERNALLY!
   void *ConstructorPointer = nullptr;

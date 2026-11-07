@@ -12,6 +12,7 @@ std::shared_ptr<CapyObject> ObjectAllocator::CreateCapyObject(void *dlHandle, co
   obj->ClassName = layout.ClassName;
   obj->TotalSize = layout.TotalSize;
   obj->BaseClasses = layout.BaseClasses;
+  obj->Visibility = layout.Visibility;
 
   // Copy Fields
   for (const auto &field : layout.Members) {
@@ -20,6 +21,7 @@ std::shared_ptr<CapyObject> ObjectAllocator::CreateCapyObject(void *dlHandle, co
     info.ByteOffset = field.ByteOffset;
     info.SizeInBytes = field.SizeInBytes;
     info.TypeName = field.TypeName;
+    info.Visibility = field.Visibility;
     obj->Fields.push_back(info);
   }
 
@@ -28,6 +30,7 @@ std::shared_ptr<CapyObject> ObjectAllocator::CreateCapyObject(void *dlHandle, co
     MethodInfo info;
     info.Name = method.DemangledName;
     info.SymbolPointer = dlsym(dlHandle, method.Name.c_str());
+    info.Visibility = layout.Visibility; // TEMPORARY VISIBILITY | TODO: Rework the method parsing into dwarf instead of elf
     if (!info.SymbolPointer) {
       std::cerr << "ObjectAllocator WARNING: "  << dlerror() << "\n";
     }

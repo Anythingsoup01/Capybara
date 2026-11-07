@@ -260,6 +260,34 @@ void LibraryLoader::CollectClassesRecursive(Dwarf_Die die, Dwarf_Die cu_die, std
   }
 }
 
+MemberVisibility LibraryLoader::ParseAccessibility(Dwarf_Die die, bool isStruct) const {
+  Dwarf_Attribute attr = nullptr;
+  Dwarf_Error error = nullptr;
+  Dwarf_Unsigned accessVal = 0;
+
+  if (dwarf_attr(die, DW_AT_accessibility, &attr, &error) == DW_DLV_OK) {
+    if (dwarf_formudata(attr, &accessVal, &error) == DW_DLV_OK) {
+      dwarf_dealloc_attribute(attr);
+      switch (accessVal) {
+        case DW_ACCESS_public:    return MemberVisibility::Public;
+        case DW_ACCESS_protected: return MemberVisibility::Protected;
+        case DW_ACCESS_private:   return MemberVisibility::Private;
+      }
+    }
+    if (error) {
+      dwarf_dealloc_error(m_Dbg, error);
+      error = nullptr;
+    }
+    dwarf_dealloc_attribute(attr);
+  } else if (error) {
+    dwarf_dealloc_error(m_Dbg, error);
+    error = nullptr;
+  }
+
+  // C++ default rules if explicit access specifier is absent
+  return isStruct ? MemberVisibility::Public : MemberVisibility::Private;
+}
+
 ClassLayoutInfo LibraryLoader::ParseClassDie(Dwarf_Die class_die) const {
   ClassLayoutInfo info;
   char *name_ptr = nullptr;
@@ -271,6 +299,18 @@ ClassLayoutInfo LibraryLoader::ParseClassDie(Dwarf_Die class_die) const {
     dwarf_dealloc_error(m_Dbg, error);
     error = nullptr;
   }
+
+  Dwarf_Half class_tag = 0;
+  if (dwarf_tag(class_die, &class_tag, &error) == DW_DLV_OK) {
+    // struct defaults to public, class defaults to private
+  }
+  bool isStruct = (class_tag == DW_TAG_structure_type);
+  if (error) {
+    dwarf_dealloc_error(m_Dbg, error);
+    error = nullptr;
+  }
+
+  info.Visibility = (class_tag == DW_TAG_class_type) ? MemberVisibility::Public : ParseAccessibility(class_die, isStruct);
 
   // Total size via DW_AT_byte_size (Fixed: replaced Dwarf_Attribute type with DW_AT_byte_size constant)
   Dwarf_Attribute size_attr = nullptr;
@@ -296,7 +336,7 @@ ClassLayoutInfo LibraryLoader::ParseClassDie(Dwarf_Die class_die) const {
       Dwarf_Half child_tag = 0;
       if (dwarf_tag(current, &child_tag, &error) == DW_DLV_OK) {
         if (child_tag == DW_TAG_member) {
-          MemberInfo member = ParseMemberDie(current);
+          MemberInfo member = ParseMemberDie(current, isStruct);
           info.Members.push_back(member);
         } else if (child_tag == DW_TAG_inheritance) {
           BaseClassInfo baseInfo{};
@@ -401,7 +441,7 @@ uint32_t ResolveTypeSize(Dwarf_Debug dbg, Dwarf_Die type_die, Dwarf_Bool is_info
   return 0;
 }
 
-MemberInfo LibraryLoader::ParseMemberDie(Dwarf_Die member_die) const {
+MemberInfo LibraryLoader::ParseMemberDie(Dwarf_Die member_die, bool isStruct) const {
   MemberInfo member{};
   Dwarf_Error error = nullptr;
 
@@ -415,6 +455,8 @@ MemberInfo LibraryLoader::ParseMemberDie(Dwarf_Die member_die) const {
     dwarf_dealloc_error(m_Dbg, error);
     error = nullptr;
   }
+
+  member.Visibility = ParseAccessibility(member_die, isStruct);
 
   // 2. Resolve DW_AT_type to get TypeName and SizeInBytes
   Dwarf_Off type_offset = 0;
