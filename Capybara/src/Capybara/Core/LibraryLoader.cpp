@@ -1,13 +1,13 @@
-#include "Capybara/cpch.h"
 #include "LibraryLoader.h"
+#include "Capybara/cpch.h"
 
 #include <cstdint>
 #include <cxxabi.h>
 #include <elf.h>
 #include <fcntl.h>
 #include <gelf.h>
-#include <libdwarf-2/libdwarf.h>
 #include <libdwarf-2/dwarf.h>
+#include <libdwarf-2/libdwarf.h>
 #include <libelf.h>
 #include <stdexcept>
 #include <string>
@@ -17,12 +17,24 @@
 
 namespace Capybara {
 
-static std::vector<std::string> s_NonUserDefines = {
-  "std::",    "basic_ostream",         "type_info",   "typedef",   "_IO_",
-  "__",       "_GLOBAL_OFFSET_TABLE_", "DW.",         "_fini",     "_init",
-  "_DYNAMIC", "frame_dummy",           "completed.0", "deregister_tm_clones",
-  "register_tm_clones", "typeinfo name", "typeinfo for", "vtable"
-};
+static std::vector<std::string> s_NonUserDefines = {"std::",
+                                                    "basic_ostream",
+                                                    "type_info",
+                                                    "typedef",
+                                                    "_IO_",
+                                                    "__",
+                                                    "_GLOBAL_OFFSET_TABLE_",
+                                                    "DW.",
+                                                    "_fini",
+                                                    "_init",
+                                                    "_DYNAMIC",
+                                                    "frame_dummy",
+                                                    "completed.0",
+                                                    "deregister_tm_clones",
+                                                    "register_tm_clones",
+                                                    "typeinfo name",
+                                                    "typeinfo for",
+                                                    "vtable"};
 
 LibraryLoader::LibraryLoader(const std::filesystem::path &libPath) {
   m_FD = open(libPath.c_str(), O_RDONLY);
@@ -118,7 +130,8 @@ void LibraryLoader::ParseAllElfSymbols() {
       unsigned char type = GELF_ST_TYPE(sym.st_info);
       unsigned char bind = GELF_ST_BIND(sym.st_info);
 
-      if (type == STT_FILE || type == STT_SECTION || sym.st_shndx == SHN_UNDEF) {
+      if (type == STT_FILE || type == STT_SECTION ||
+          sym.st_shndx == SHN_UNDEF) {
         continue;
       }
 
@@ -175,10 +188,9 @@ void LibraryLoader::ParseAllDwarfClasses() {
   Dwarf_Error err = NULL;
 
   while (true) {
-    int res = dwarf_next_cu_header_d(
-        m_Dbg, is_info, nullptr, nullptr, nullptr,
-        nullptr, nullptr, nullptr, nullptr,
-        nullptr, nullptr, nullptr, &err);
+    int res = dwarf_next_cu_header_d(m_Dbg, is_info, nullptr, nullptr, nullptr,
+                                     nullptr, nullptr, nullptr, nullptr,
+                                     nullptr, nullptr, nullptr, &err);
 
     if (res == DW_DLV_NO_ENTRY)
       break;
@@ -199,7 +211,9 @@ void LibraryLoader::ParseAllDwarfClasses() {
   m_Classes = classes;
 }
 
-void LibraryLoader::CollectClassesRecursive(Dwarf_Die die, Dwarf_Die cu_die, std::unordered_map<std::string, ClassLayoutInfo> &classes) const {
+void LibraryLoader::CollectClassesRecursive(
+    Dwarf_Die die, Dwarf_Die cu_die,
+    std::unordered_map<std::string, ClassLayoutInfo> &classes) const {
   Dwarf_Die current_die = die;
 
   while (current_die != nullptr) {
@@ -260,7 +274,8 @@ void LibraryLoader::CollectClassesRecursive(Dwarf_Die die, Dwarf_Die cu_die, std
   }
 }
 
-MemberVisibility LibraryLoader::ParseAccessibility(Dwarf_Die die, bool isStruct) const {
+MemberVisibility LibraryLoader::ParseAccessibility(Dwarf_Die die,
+                                                   bool isStruct) const {
   Dwarf_Attribute attr = nullptr;
   Dwarf_Error error = nullptr;
   Dwarf_Unsigned accessVal = 0;
@@ -269,9 +284,12 @@ MemberVisibility LibraryLoader::ParseAccessibility(Dwarf_Die die, bool isStruct)
     if (dwarf_formudata(attr, &accessVal, &error) == DW_DLV_OK) {
       dwarf_dealloc_attribute(attr);
       switch (accessVal) {
-        case DW_ACCESS_public:    return MemberVisibility::Public;
-        case DW_ACCESS_protected: return MemberVisibility::Protected;
-        case DW_ACCESS_private:   return MemberVisibility::Private;
+      case DW_ACCESS_public:
+        return MemberVisibility::Public;
+      case DW_ACCESS_protected:
+        return MemberVisibility::Protected;
+      case DW_ACCESS_private:
+        return MemberVisibility::Private;
       }
     }
     if (error) {
@@ -310,9 +328,12 @@ ClassLayoutInfo LibraryLoader::ParseClassDie(Dwarf_Die class_die) const {
     error = nullptr;
   }
 
-  info.Visibility = (class_tag == DW_TAG_class_type) ? MemberVisibility::Public : ParseAccessibility(class_die, isStruct);
+  info.Visibility = (class_tag == DW_TAG_class_type)
+                        ? MemberVisibility::Public
+                        : ParseAccessibility(class_die, isStruct);
 
-  // Total size via DW_AT_byte_size (Fixed: replaced Dwarf_Attribute type with DW_AT_byte_size constant)
+  // Total size via DW_AT_byte_size (Fixed: replaced Dwarf_Attribute type with
+  // DW_AT_byte_size constant)
   Dwarf_Attribute size_attr = nullptr;
   Dwarf_Unsigned byte_size = 0;
   if (dwarf_attr(class_die, DW_AT_byte_size, &size_attr, &error) == DW_DLV_OK) {
@@ -344,11 +365,15 @@ ClassLayoutInfo LibraryLoader::ParseClassDie(Dwarf_Die class_die) const {
           // 1. Resolve base class type reference (DW_AT_type)
           Dwarf_Off base_type_offset = 0;
           Dwarf_Bool is_info = 1;
-          if (dwarf_dietype_offset(child, &base_type_offset, &is_info, &error) == DW_DLV_OK) {
-            Dwarf_Die base_type_die = FindDieByOffset(base_type_offset, is_info);
+          if (dwarf_dietype_offset(child, &base_type_offset, &is_info,
+                                   &error) == DW_DLV_OK) {
+            Dwarf_Die base_type_die =
+                FindDieByOffset(base_type_offset, is_info);
             if (base_type_die) {
               char *base_name_ptr = nullptr;
-              if (dwarf_diename(base_type_die, &base_name_ptr, &error) == DW_DLV_OK && base_name_ptr) {
+              if (dwarf_diename(base_type_die, &base_name_ptr, &error) ==
+                      DW_DLV_OK &&
+                  base_name_ptr) {
                 baseInfo.ClassName = base_name_ptr;
                 dwarf_dealloc(m_Dbg, base_name_ptr, DW_DLA_STRING);
               }
@@ -358,7 +383,8 @@ ClassLayoutInfo LibraryLoader::ParseClassDie(Dwarf_Die class_die) const {
 
           // 2. Extract base class memory offset (DW_AT_data_member_location)
           Dwarf_Attribute loc_attr = nullptr;
-          if (dwarf_attr(child, DW_AT_data_member_location, &loc_attr, &error) == DW_DLV_OK) {
+          if (dwarf_attr(child, DW_AT_data_member_location, &loc_attr,
+                         &error) == DW_DLV_OK) {
             Dwarf_Unsigned uval = 0;
             if (dwarf_formudata(loc_attr, &uval, &error) == DW_DLV_OK) {
               baseInfo.ByteOffset = static_cast<uint32_t>(uval);
@@ -400,48 +426,94 @@ ClassLayoutInfo LibraryLoader::ParseClassDie(Dwarf_Die class_die) const {
   return info;
 }
 
-uint32_t ResolveTypeSize(Dwarf_Debug dbg, Dwarf_Die type_die, Dwarf_Bool is_info) {
-  if (!type_die) return 0;
+uint32_t ResolveTypeSize(Dwarf_Debug dbg, Dwarf_Die type_die,
+                         Dwarf_Bool is_info) {
+  if (!type_die)
+    return 0;
+
+  Dwarf_Error error = nullptr;
 
   // 1. Try getting the byte size directly from the current DIE
   Dwarf_Unsigned byte_size = 0;
-  Dwarf_Error error = nullptr;
   if (dwarf_bytesize(type_die, &byte_size, &error) == DW_DLV_OK) {
     return static_cast<uint32_t>(byte_size);
   }
-  if (error) { dwarf_dealloc(dbg, error, DW_DLA_ERROR); }
+  if (error) {
+    dwarf_dealloc_error(dbg, error); // Ensure consistent error cleanup
+    error = nullptr;
+  }
 
-  // 2. If it's a modifier/typedef/pointer without a direct size, follow DW_AT_type
+  // 2. Inspect tag to handle modifiers, typedefs, and pointers
   Dwarf_Half tag = 0;
   if (dwarf_tag(type_die, &tag, &error) == DW_DLV_OK) {
-    if (tag == DW_TAG_typedef || tag == DW_TAG_const_type || 
-      tag == DW_TAG_volatile_type || tag == DW_TAG_restrict_type || 
-      tag == DW_TAG_pointer_type) {
+    if (tag == DW_TAG_typedef || tag == DW_TAG_const_type ||
+        tag == DW_TAG_volatile_type || tag == DW_TAG_restrict_type ||
+        tag == DW_TAG_pointer_type) {
 
       Dwarf_Off type_offset = 0;
-      Dwarf_Bool is_info = 0;
-      if (dwarf_dietype_offset(type_die, &type_offset, &is_info, &error) == DW_DLV_OK) {
+      Dwarf_Bool sub_is_info =
+          is_info; // Preserve incoming context without shadowing confusion
+
+      if (dwarf_dietype_offset(type_die, &type_offset, &sub_is_info, &error) ==
+          DW_DLV_OK) {
         Dwarf_Die underlying_die = nullptr;
-        // Use dwarf_offdie_b or dwarf_offdie depending on your libdwarf version
-        if (dwarf_offdie_b(dbg, type_offset, is_info, &underlying_die, &error) == DW_DLV_OK) {
-          uint32_t size = ResolveTypeSize(dbg, underlying_die, is_info);
-          dwarf_dealloc(dbg, underlying_die, DW_DLA_DIE);
+        if (dwarf_offdie_b(dbg, type_offset, sub_is_info, &underlying_die,
+                           &error) == DW_DLV_OK) {
+          uint32_t size = ResolveTypeSize(dbg, underlying_die, sub_is_info);
+          dwarf_dealloc_die(underlying_die);
           return size;
         }
       }
+      if (error) {
+        dwarf_dealloc_error(dbg, error);
+        error = nullptr;
+      }
     }
   }
-    if (error) { dwarf_dealloc(dbg, error, DW_DLA_ERROR); }
+  if (error) {
+    dwarf_dealloc_error(dbg, error);
+    error = nullptr;
+  }
 
-  // Fallback for pointers if target architecture size is known (e.g., 8 bytes on x86_64)
+  // 3. Fallback for pointers
   if (tag == DW_TAG_pointer_type) {
-    return 8; 
+    return 8; // 64-bit architecture pointer size
+  }
+
+  // 4. Fallback for base types if DW_AT_byte_size was omitted by the compiler
+  if (tag == DW_TAG_base_type) {
+    char *name_ptr = nullptr;
+    if (dwarf_diename(type_die, &name_ptr, &error) == DW_DLV_OK && name_ptr) {
+      std::string typeName(name_ptr);
+      dwarf_dealloc(dbg, name_ptr, DW_DLA_STRING);
+
+      if (typeName == "int" || typeName == "unsigned int" ||
+          typeName == "float") {
+        return 4;
+      }
+      if (typeName == "double" || typeName == "long long" ||
+          typeName == "unsigned long long" || typeName == "long") {
+        return 8;
+      }
+      if (typeName == "char" || typeName == "bool" || typeName == "int8_t" ||
+          typeName == "uint8_t") {
+        return 1;
+      }
+      if (typeName == "short" || typeName == "uint16_t") {
+        return 2;
+      }
+    }
+    if (error) {
+      dwarf_dealloc_error(dbg, error);
+      error = nullptr;
+    }
   }
 
   return 0;
 }
 
-MemberInfo LibraryLoader::ParseMemberDie(Dwarf_Die member_die, bool isStruct) const {
+MemberInfo LibraryLoader::ParseMemberDie(Dwarf_Die member_die,
+                                         bool isStruct) const {
   MemberInfo member{};
   Dwarf_Error error = nullptr;
 
@@ -458,47 +530,245 @@ MemberInfo LibraryLoader::ParseMemberDie(Dwarf_Die member_die, bool isStruct) co
 
   member.Visibility = ParseAccessibility(member_die, isStruct);
 
-  // 2. Resolve DW_AT_type to get TypeName and SizeInBytes
+  // 2. Resolve DW_AT_type to get TypeName, SizeInBytes, and handle
+  // pointers/qualifiers
   Dwarf_Off type_offset = 0;
   Dwarf_Bool is_info = 1;
 
-  // Get the offset of the underlying type DIE
   if (dwarf_dietype_offset(member_die, &type_offset, &is_info, &error) ==
       DW_DLV_OK) {
     Dwarf_Die type_die = nullptr;
 
-    // Fetch the type DIE using its offset
     if (dwarf_offdie_b(m_Dbg, type_offset, is_info, &type_die, &error) ==
             DW_DLV_OK &&
         type_die) {
 
-      // Extract the Type Name (e.g., "int")
-      char *type_name_ptr = nullptr;
-      if (dwarf_diename(type_die, &type_name_ptr, &error) == DW_DLV_OK &&
-          type_name_ptr) {
-        member.TypeName = type_name_ptr;
-        dwarf_dealloc(m_Dbg, type_name_ptr, DW_DLA_STRING);
+      Dwarf_Die current_type_die = type_die;
+      bool isPointer = false;
+
+      // Unwrap pointers, const/volatile qualifiers, and typedefs to find the
+      // underlying type
+      while (current_type_die) {
+        Dwarf_Half type_tag = 0;
+        if (dwarf_tag(current_type_die, &type_tag, &error) != DW_DLV_OK) {
+          break;
+        }
+
+        if (type_tag == DW_TAG_pointer_type) {
+          isPointer = true;
+        } else if (type_tag == DW_TAG_class_type ||
+                   type_tag == DW_TAG_structure_type ||
+                   type_tag == DW_TAG_base_type || type_tag == DW_TAG_typedef) {
+
+          char *type_name_ptr = nullptr;
+          if (dwarf_diename(current_type_die, &type_name_ptr, &error) ==
+                  DW_DLV_OK &&
+              type_name_ptr) {
+            member.TypeName = type_name_ptr;
+
+            if (member.TypeName.find("vector") != std::string::npos) {
+              std::string typeName = member.TypeName;
+              if (typeName.find('<') != std::string::npos) {
+                typeName = typeName.substr(0, typeName.find('<'));
+                member.TypeName = typeName;
+              }
+              member.IsVector = true;
+
+              Dwarf_Die template_child = nullptr;
+              if (dwarf_child(current_type_die, &template_child, &error) ==
+                      DW_DLV_OK &&
+                  template_child) {
+                Dwarf_Die curr_template = template_child;
+                while (curr_template) {
+                  Dwarf_Half t_tag = 0;
+                  if (dwarf_tag(curr_template, &t_tag, nullptr) == DW_DLV_OK &&
+                      t_tag == DW_TAG_template_type_parameter) {
+
+                    Dwarf_Off param_type_offset = 0;
+                    Dwarf_Bool p_is_info = 1;
+                    if (dwarf_dietype_offset(curr_template, &param_type_offset,
+                                             &p_is_info, &error) == DW_DLV_OK) {
+                      Dwarf_Die param_type_die = nullptr;
+                      if (dwarf_offdie_b(m_Dbg, param_type_offset, p_is_info,
+                                         &param_type_die,
+                                         &error) == DW_DLV_OK &&
+                          param_type_die) {
+
+                        // --- Robust DWARF Type Chain Resolution (Handles
+                        // pointers, const, etc.) ---
+                        std::string resolvedTypeName;
+                        Dwarf_Die current_modifier_die = param_type_die;
+                        int pointerDepth = 0;
+                        bool isConst = false;
+
+                        while (current_modifier_die != nullptr) {
+                          Dwarf_Half mod_tag = 0;
+                          if (dwarf_tag(current_modifier_die, &mod_tag,
+                                        &error) != DW_DLV_OK) {
+                            break;
+                          }
+
+                          if (mod_tag == DW_TAG_pointer_type) {
+                            pointerDepth++;
+                            Dwarf_Off next_off = 0;
+                            if (dwarf_dietype_offset(current_modifier_die,
+                                                     &next_off, &p_is_info,
+                                                     &error) == DW_DLV_OK) {
+                              Dwarf_Die next_die = nullptr;
+                              if (dwarf_offdie_b(m_Dbg, next_off, p_is_info,
+                                                 &next_die,
+                                                 &error) == DW_DLV_OK &&
+                                  next_die) {
+                                dwarf_dealloc_die(current_modifier_die);
+                                current_modifier_die = next_die;
+                                continue;
+                              }
+                            }
+                            break;
+                          } else if (mod_tag == DW_TAG_const_type) {
+                            isConst = true;
+                            Dwarf_Off next_off = 0;
+                            if (dwarf_dietype_offset(current_modifier_die,
+                                                     &next_off, &p_is_info,
+                                                     &error) == DW_DLV_OK) {
+                              Dwarf_Die next_die = nullptr;
+                              if (dwarf_offdie_b(m_Dbg, next_off, p_is_info,
+                                                 &next_die,
+                                                 &error) == DW_DLV_OK &&
+                                  next_die) {
+                                dwarf_dealloc_die(current_modifier_die);
+                                current_modifier_die = next_die;
+                                continue;
+                              }
+                            }
+                            break;
+                          } else {
+                            char *p_name = nullptr;
+                            if (dwarf_diename(current_modifier_die, &p_name,
+                                              &error) == DW_DLV_OK &&
+                                p_name) {
+                              resolvedTypeName = p_name;
+                              dwarf_dealloc(m_Dbg, p_name, DW_DLA_STRING);
+                            }
+                            break;
+                          }
+                        }
+
+                        if (current_modifier_die &&
+                            current_modifier_die != param_type_die) {
+                          dwarf_dealloc_die(current_modifier_die);
+                        }
+
+                        if (isConst) {
+                          resolvedTypeName = "const " + resolvedTypeName;
+                        }
+                        for (int p = 0; p < pointerDepth; ++p) {
+                          resolvedTypeName.append(" *");
+                        }
+
+                        member.ElementTypeName = resolvedTypeName;
+                        if (error) {
+                          dwarf_dealloc_error(m_Dbg, error);
+                          error = nullptr;
+                        }
+                        // --------------------------------------------------------------------------
+
+                        // Resolve exact byte size of element type T
+                        member.ElementSizeInBytes =
+                            ResolveTypeSize(m_Dbg, param_type_die, p_is_info);
+                        if (member.ElementSizeInBytes == 0) {
+                          Dwarf_Unsigned fallback_size = 0;
+                          if (GetTypeByteSize(param_type_die, p_is_info,
+                                              fallback_size)) {
+                            member.ElementSizeInBytes =
+                                static_cast<uint32_t>(fallback_size);
+                          }
+                        }
+
+                        dwarf_dealloc_die(param_type_die);
+                      }
+                    }
+                    break; // First template parameter is T in std::vector<T,
+                           // Alloc>
+                  }
+
+                  Dwarf_Die next_t = nullptr;
+                  if (dwarf_siblingof_c(curr_template, &next_t, nullptr) !=
+                          DW_DLV_OK ||
+                      !next_t) {
+                    if (curr_template != template_child)
+                      dwarf_dealloc_die(curr_template);
+                    break;
+                  }
+                  if (curr_template != template_child)
+                    dwarf_dealloc_die(curr_template);
+                  curr_template = next_t;
+                }
+                dwarf_dealloc_die(template_child);
+              }
+            }
+
+            if (isPointer) {
+              member.TypeName +=
+                  "*"; // Appends '*' to clearly denote pointer types
+            }
+            dwarf_dealloc(m_Dbg, type_name_ptr, DW_DLA_STRING);
+          }
+          if (error) {
+            dwarf_dealloc_error(m_Dbg, error);
+            error = nullptr;
+          }
+          break;
+        }
+
+        // Follow the next DW_AT_type link down the chain
+        Dwarf_Attribute sub_attr = nullptr;
+        if (dwarf_attr(current_type_die, DW_AT_type, &sub_attr, &error) ==
+            DW_DLV_OK) {
+          Dwarf_Off sub_offset = 0;
+          Dwarf_Half sub_form = 0;
+          if (dwarf_whatform(sub_attr, &sub_form, &error) == DW_DLV_OK) {
+            int sub_res =
+                (sub_form == DW_FORM_ref_addr)
+                    ? dwarf_global_formref(sub_attr, &sub_offset, &error)
+                    : dwarf_formref(sub_attr, &sub_offset, &is_info, &error);
+            dwarf_dealloc_attribute(sub_attr);
+
+            if (sub_res == DW_DLV_OK) {
+              Dwarf_Die next_die = nullptr;
+              if (dwarf_offdie_b(m_Dbg, sub_offset, is_info, &next_die,
+                                 &error) == DW_DLV_OK) {
+                if (current_type_die != type_die) {
+                  dwarf_dealloc_die(current_type_die);
+                }
+                current_type_die = next_die;
+                continue;
+              }
+            }
+          } else {
+            dwarf_dealloc_attribute(sub_attr);
+          }
+        }
+        break;
       }
-      if (error) {
-        dwarf_dealloc_error(m_Dbg, error);
-        error = nullptr;
-      }
 
-
-      member.SizeInBytes = ResolveTypeSize(m_Dbg, type_die, is_info);
-
-      if (error) {
-        dwarf_dealloc_error(m_Dbg, error);
-        error = nullptr;
-      }
-
-      if (member.SizeInBytes == 0) {
-        Dwarf_Unsigned fallback_size = 0;
-        if (GetTypeByteSize(type_die, is_info, fallback_size)) {
-          member.SizeInBytes = static_cast<uint32_t>(fallback_size);
+      if (member.IsVector) {
+        member.SizeInBytes = 24; // Typical vector size
+      } else if (isPointer) {
+        member.SizeInBytes = 8;
+      } else {
+        member.SizeInBytes = ResolveTypeSize(m_Dbg, type_die, is_info);
+        if (member.SizeInBytes == 0) {
+          Dwarf_Unsigned fallback_size = 0;
+          if (GetTypeByteSize(type_die, is_info, fallback_size)) {
+            member.SizeInBytes = static_cast<uint32_t>(fallback_size);
+          }
         }
       }
 
+      if (current_type_die && current_type_die != type_die) {
+        dwarf_dealloc_die(current_type_die);
+      }
       dwarf_dealloc_die(type_die);
     }
   }
@@ -507,6 +777,7 @@ MemberInfo LibraryLoader::ParseMemberDie(Dwarf_Die member_die, bool isStruct) co
     error = nullptr;
   }
 
+  // 3. Extract member byte offset (DW_AT_data_member_location)
   Dwarf_Attribute attr = nullptr;
   uint64_t byte_offset = 0;
   if (dwarf_attr(member_die, DW_AT_data_member_location, &attr, &error) ==
@@ -514,7 +785,7 @@ MemberInfo LibraryLoader::ParseMemberDie(Dwarf_Die member_die, bool isStruct) co
     Dwarf_Half form = 0;
     if (dwarf_whatform(attr, &form, &error) == DW_DLV_OK) {
 
-      // 1. Handle direct constant forms (e.g., DW_FORM_data1, DW_FORM_udata)
+      // Handle direct constant forms
       if (form == DW_FORM_data1 || form == DW_FORM_data2 ||
           form == DW_FORM_data4 || form == DW_FORM_data8 ||
           form == DW_FORM_udata) {
@@ -528,28 +799,25 @@ MemberInfo LibraryLoader::ParseMemberDie(Dwarf_Die member_die, bool isStruct) co
           byte_offset = static_cast<uint64_t>(sval);
         }
       }
-      // 2. Handle expression/block forms (e.g., DW_FORM_exprloc, DW_FORM_block)
+      // Handle expression/block forms (e.g., DW_OP_plus_uconst)
       else if (form == DW_FORM_exprloc || form == DW_FORM_block ||
                form == DW_FORM_block1 || form == DW_FORM_block2 ||
                form == DW_FORM_block4) {
         Dwarf_Block *block = nullptr;
         if (dwarf_formblock(attr, &block, &error) == DW_DLV_OK && block) {
           if (block->bl_len > 0 && block->bl_data) {
-            // Cast bl_data from void* (Dwarf_Ptr) to unsigned char* for safe
-            // indexing
             const uint8_t *data_bytes =
                 reinterpret_cast<const uint8_t *>(block->bl_data);
 
-            // Check if it uses DW_OP_plus_uconst (opcode 0x23)
-            if (data_bytes[0] == 0x23 && block->bl_len > 1) {
-              // Decode the ULEB128 offset following the opcode
+            if (data_bytes[0] == 0x23 &&
+                block->bl_len > 1) { // DW_OP_plus_uconst
               uint64_t value = 0;
               unsigned int shift = 0;
               for (Dwarf_Unsigned i = 1; i < block->bl_len; ++i) {
                 uint8_t byte = data_bytes[i];
                 value |= static_cast<uint64_t>(byte & 0x7F) << shift;
                 if ((byte & 0x80) == 0) {
-                  break; // End of ULEB128 sequence
+                  break;
                 }
                 shift += 7;
               }
@@ -567,10 +835,8 @@ MemberInfo LibraryLoader::ParseMemberDie(Dwarf_Die member_die, bool isStruct) co
   }
 
   member.ByteOffset = byte_offset;
-
   return member;
 }
-
 bool LibraryLoader::IsUserDefinedDie(Dwarf_Die die, Dwarf_Die cu_die) const {
   // 1. Check Class Name Blacklist first (fastest and most reliable for
   // standard/compiler types)
@@ -626,7 +892,8 @@ bool LibraryLoader::IsUserDefinedDie(Dwarf_Die die, Dwarf_Die cu_die) const {
   return true;
 }
 
-Dwarf_Die LibraryLoader::FindDieByOffset(Dwarf_Off offset, Dwarf_Bool is_info) const {
+Dwarf_Die LibraryLoader::FindDieByOffset(Dwarf_Off offset,
+                                         Dwarf_Bool is_info) const {
   Dwarf_Die target_die = nullptr;
   Dwarf_Error error = nullptr;
 
@@ -639,7 +906,8 @@ Dwarf_Die LibraryLoader::FindDieByOffset(Dwarf_Off offset, Dwarf_Bool is_info) c
   return nullptr;
 }
 
-bool LibraryLoader::GetTypeByteSize(Dwarf_Die die, Dwarf_Bool is_info, Dwarf_Unsigned &out_size) const {
+bool LibraryLoader::GetTypeByteSize(Dwarf_Die die, Dwarf_Bool is_info,
+                                    Dwarf_Unsigned &out_size) const {
   Dwarf_Half tag = 0;
   if (dwarf_tag(die, &tag, nullptr) != DW_DLV_OK)
     return false;

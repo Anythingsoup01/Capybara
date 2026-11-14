@@ -1,5 +1,5 @@
-#include "Capybara/cpch.h"
 #include "ObjectAllocator.h"
+#include "Capybara/cpch.h"
 
 #include "ReflectionTypes.h"
 
@@ -7,7 +7,9 @@
 
 namespace Capybara {
 
-std::shared_ptr<CapyObject> ObjectAllocator::CreateCapyObject(void *dlHandle, const ClassLayoutInfo &layout) {
+std::shared_ptr<CapyObject>
+ObjectAllocator::CreateCapyObject(void *dlHandle,
+                                  const ClassLayoutInfo &layout) {
   auto obj = std::make_shared<CapyObject>();
   obj->ClassName = layout.ClassName;
   obj->TotalSize = layout.TotalSize;
@@ -22,6 +24,9 @@ std::shared_ptr<CapyObject> ObjectAllocator::CreateCapyObject(void *dlHandle, co
     info.SizeInBytes = field.SizeInBytes;
     info.TypeName = field.TypeName;
     info.Visibility = field.Visibility;
+    info.IsVector = field.IsVector;
+    info.ElementTypeName = field.ElementTypeName;
+    info.ElementSizeInBytes = field.ElementSizeInBytes;
     obj->Fields.push_back(info);
   }
 
@@ -30,9 +35,10 @@ std::shared_ptr<CapyObject> ObjectAllocator::CreateCapyObject(void *dlHandle, co
     MethodInfo info;
     info.Name = method.DemangledName;
     info.SymbolPointer = dlsym(dlHandle, method.Name.c_str());
-    info.Visibility = layout.Visibility; // TEMPORARY VISIBILITY | TODO: Rework the method parsing into dwarf instead of elf
+    info.Visibility =
+        layout.Visibility; // TEMPORARY VISIBILITY | TODO: Rework the method parsing into dwarf instead of elf
     if (!info.SymbolPointer) {
-      std::cerr << "ObjectAllocator WARNING: "  << dlerror() << "\n";
+      std::cerr << "ObjectAllocator WARNING: " << dlerror() << "\n";
     }
     obj->Methods.push_back(std::move(info));
   }
@@ -47,22 +53,59 @@ std::shared_ptr<CapyObject> ObjectAllocator::CreateCapyObject(void *dlHandle, co
 
     // 2. Extract and store default values safely
     for (auto &field : obj->Fields) {
-      field.DefaultValue.resize(field.SizeInBytes, 0); // Allocate buffer
-      instance->GetFieldVoid(field.Name, obj.get(), field.DefaultValue.data(), field.SizeInBytes);
-    }
+      if (!field.IsVector) {
+        // Primitive / Custom Struct: Direct byte copy from object memory
+        // offset
+        field.DefaultValue.resize(field.SizeInBytes, 0);
+        instance->GetFieldVoid(field.Name, obj.get(), field.DefaultValue.data(),
+                               field.SizeInBytes);
+      } else {
+        // Vector: We cannot just copy the 24-byte header pointers because the
+        // temporary instance's destructor will free the underlying heap
+        // buffer. Instead, inspect the vector's live state in the
+        // constructor's memory, and deep-copy its elements or serialize its
+        // default configuration.
 
-    // 3. Clean up: Run destructor on the temporary instance before discarding it
+        // Get pointer to the 24-byte vector header inside RawMemory at
+        // field.ByteOffset
+        void *vecPtr = instance->RawMemory.data() + field.ByteOffset;
+        auto *vecHeader = reinterpret_cast<VectorHeader *>(vecPtr);
+
+        size_t count = vecHeader->GetSize(field.ElementSizeInBytes);
+        field.ElementCount = count;
+
+        if (count > 0) {
+          // If the constructor populated default elements,
+          // serialize/deep-copy them into DefaultValue Structure of
+          // DefaultValue for vectors: [size_t count] followed by [element
+          // data...]
+          size_t totalPayloadSize =
+              sizeof(size_t) + (count * field.ElementSizeInBytes);
+          field.DefaultValue.resize(totalPayloadSize);
+
+          std::memcpy(field.DefaultValue.data(), &count, sizeof(size_t));
+          std::memcpy(field.DefaultValue.data() + sizeof(size_t),
+                      vecHeader->_M_start, count * field.ElementSizeInBytes);
+        } else {
+          // Default vector is empty (count = 0)
+          field.DefaultValue.resize(sizeof(size_t), 0);
+          size_t zeroCount = 0;
+          std::memcpy(field.DefaultValue.data(), &zeroCount, sizeof(size_t));
+        }
+      }
+    }
+    // 3. Clean up: Run destructor on the temporary instance before
+    // discarding it
     if (layout.DestructorName.size() > 0) {
       obj->DestructorPointer = dlsym(dlHandle, layout.DestructorName.c_str());
       if (obj->DestructorPointer) {
-        ((void (*)(void *))(obj->DestructorPointer))(instance->RawMemory.data());
+        ((void (*)(void *))(obj->DestructorPointer))(
+            instance->RawMemory.data());
       }
     }
   }
-
   dlerror();
 
   return obj;
 }
-
-}
+} // namespace Capybara

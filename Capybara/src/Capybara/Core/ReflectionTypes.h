@@ -1,13 +1,13 @@
 #pragma once
 
 #include "Capybara.h"
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <memory>
 #include <vector>
 
 #include <ffi.h>
-
 
 namespace Capybara {
 
@@ -22,10 +22,10 @@ struct SymbolInfo {
 };
 
 enum class MemberVisibility {
-    Public,
-    Protected,
-    Private,
-    Implicit // Fallback based on class vs struct if attribute is absent
+  Public,
+  Protected,
+  Private,
+  Implicit // Fallback based on class vs struct if attribute is absent
 };
 
 struct MemberInfo {
@@ -34,16 +34,22 @@ struct MemberInfo {
   uint64_t ByteOffset = 0;
   uint64_t SizeInBytes = 0;
   MemberVisibility Visibility;
+
+  bool IsVector = false;
+  std::string ElementTypeName;
+  uint64_t ElementSizeInBytes = 0;
 };
 
 struct BaseClassInfo {
-    std::string ClassName;
-    uint32_t ByteOffset = 0; // Offset of the base subobject within the derived class
+  std::string ClassName;
+  uint32_t ByteOffset =
+      0; // Offset of the base subobject within the derived class
 };
 
 // For classes
 struct ClassLayoutInfo {
   std::string ClassName;
+  std::string MangledName;
   uint64_t TotalSize = 0;
   std::string ConstructorName;
   std::string DestructorName;
@@ -60,8 +66,38 @@ struct FieldInfo {
   std::string TypeName;
   uint64_t ByteOffset;
   uint64_t SizeInBytes;
-  std::vector<uint8_t> DefaultValue;
   MemberVisibility Visibility;
+
+  bool IsVector = false;
+  std::string ElementTypeName;
+  uint64_t ElementSizeInBytes = 0;
+  uint64_t ElementCount = 0;
+
+  std::vector<uint8_t> DefaultValue;
+};
+
+struct VectorHeader {
+  void *_M_start;
+  void *_M_finish;
+  void *_M_end_of_storage;
+
+  size_t GetCount() const {
+    size_t count = *reinterpret_cast<const size_t *>(_M_start);
+    return count;
+  }
+
+  size_t GetSize(size_t elementSize) const {
+    if (!_M_start || _M_finish < _M_start)
+      return 0;
+    return (reinterpret_cast<uintptr_t>(_M_finish) -
+            reinterpret_cast<uintptr_t>(_M_start)) /
+           elementSize;
+  }
+
+  void *GetElement(size_t index, size_t elementSize) const {
+    return reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(_M_start) +
+                                    (index * elementSize));
+  }
 };
 
 struct MethodInfo {
@@ -93,13 +129,16 @@ struct CapyObject {
       bool Found;
     };
 
-    FieldLocation FindFieldRecursive(const std::string &fieldName, const CapyObject *classDef, uint32_t baseOffset = 0) const {
-      if (!classDef) return { 0, 0, false };
+    FieldLocation FindFieldRecursive(const std::string &fieldName,
+                                     const CapyObject *classDef,
+                                     uint32_t baseOffset = 0) const {
+      if (!classDef)
+        return {0, 0, false};
 
       // 1. Check fields in the current class
       for (const auto &field : classDef->Fields) {
         if (field.Name == fieldName) {
-          return { baseOffset + field.ByteOffset, field.SizeInBytes, true };
+          return {baseOffset + field.ByteOffset, field.SizeInBytes, true};
         }
       }
 
@@ -107,20 +146,49 @@ struct CapyObject {
       for (const auto &baseClassInfo : classDef->BaseClasses) {
         auto baseClassDef = Capybara::GetClass(baseClassInfo.ClassName);
         if (baseClassDef) {
-          auto result = FindFieldRecursive(fieldName, baseClassDef.get(), baseOffset + baseClassInfo.ByteOffset);
+          auto result =
+              FindFieldRecursive(fieldName, baseClassDef.get(),
+                                 baseOffset + baseClassInfo.ByteOffset);
           if (result.Found) {
             return result;
           }
         }
       }
 
-      return { 0, 0, false };
+      return {0, 0, false};
     }
 
-    // Returns a raw void* pointer directly to the field's memory within RawMemory
-    void* GetFieldPtr(const std::string &fieldName, const CapyObject *classDef) {
+    const FieldInfo *FindFieldInfoRecursive(const std::string &fieldName,
+                                            const CapyObject *classDef) const {
+      if (!classDef)
+        return nullptr;
+
+      for (const auto &field : classDef->Fields) {
+        if (field.Name == fieldName) {
+          return &field;
+        }
+      }
+
+      for (const auto &baseClassInfo : classDef->BaseClasses) {
+        auto baseClassDef = Capybara::GetClass(baseClassInfo.ClassName);
+        if (baseClassDef) {
+          if (auto *found =
+                  FindFieldInfoRecursive(fieldName, baseClassDef.get())) {
+            return found;
+          }
+        }
+      }
+
+      return nullptr;
+    }
+
+    // Returns a raw void* pointer directly to the field's memory within
+    // RawMemory
+    void *GetFieldPtr(const std::string &fieldName,
+                      const CapyObject *classDef) {
       auto loc = FindFieldRecursive(fieldName, classDef);
-      if (!loc.Found) return nullptr;
+      if (!loc.Found)
+        return nullptr;
 
       if (RawMemory.size() < loc.ByteOffset + loc.Size) {
         return nullptr;
@@ -130,15 +198,19 @@ struct CapyObject {
     }
 
     template <typename T>
-    bool GetField(const std::string &fieldName, const CapyObject *classDef, T *buffer) {
+    bool GetField(const std::string &fieldName, const CapyObject *classDef,
+                  T *buffer) {
       auto loc = FindFieldRecursive(fieldName, classDef);
       if (!loc.Found) {
-        if (buffer) buffer = nullptr;
+        if (buffer)
+          buffer = nullptr;
         return false;
       }
 
-      if (RawMemory.size() < loc.ByteOffset + loc.Size || sizeof(T) < loc.Size) {
-        if (buffer) buffer = nullptr;
+      if (RawMemory.size() < loc.ByteOffset + loc.Size ||
+          sizeof(T) < loc.Size) {
+        if (buffer)
+          buffer = nullptr;
         return false;
       }
 
@@ -147,11 +219,14 @@ struct CapyObject {
     }
 
     template <typename T>
-    bool SetField(const std::string &fieldName, const T &value, const CapyObject *classDef) {
+    bool SetField(const std::string &fieldName, const T &value,
+                  const CapyObject *classDef) {
       auto loc = FindFieldRecursive(fieldName, classDef);
-      if (!loc.Found) return false;
+      if (!loc.Found)
+        return false;
 
-      if (RawMemory.size() < loc.ByteOffset + loc.Size || sizeof(T) < loc.Size) {
+      if (RawMemory.size() < loc.ByteOffset + loc.Size ||
+          sizeof(T) < loc.Size) {
         return false;
       }
 
@@ -160,11 +235,14 @@ struct CapyObject {
     }
 
     // Generic void* GetField utilizing field.Size
-    bool GetFieldVoid(const std::string &fieldName, const CapyObject *classDef, void *buffer, size_t bufferSize) {
+    bool GetFieldVoid(const std::string &fieldName, const CapyObject *classDef,
+                      void *buffer, size_t bufferSize) {
       auto loc = FindFieldRecursive(fieldName, classDef);
-      if (!loc.Found) return false;
+      if (!loc.Found)
+        return false;
 
-      if (RawMemory.size() < loc.ByteOffset + loc.Size || bufferSize < loc.Size) {
+      if (RawMemory.size() < loc.ByteOffset + loc.Size ||
+          bufferSize < loc.Size) {
         return false;
       }
 
@@ -173,16 +251,105 @@ struct CapyObject {
     }
 
     // Generic void* SetField utilizing field.Size
-    bool SetFieldVoid(const std::string &fieldName, const CapyObject *classDef, const void *valueBuffer, size_t valueSize) {
+    bool SetFieldVoid(const std::string &fieldName, const CapyObject *classDef,
+                      const void *valueBuffer, size_t valueSize) {
       auto loc = FindFieldRecursive(fieldName, classDef);
-      if (!loc.Found) return false;
+      if (!loc.Found)
+        return false;
 
-      if (RawMemory.size() < loc.ByteOffset + loc.Size || valueSize < loc.Size) {
+      if (RawMemory.size() < loc.ByteOffset + loc.Size ||
+          valueSize < loc.Size) {
         return false;
       }
 
       std::memcpy(RawMemory.data() + loc.ByteOffset, valueBuffer, loc.Size);
       return true;
+    }
+
+    bool GetFieldVector(const std::string &fieldName,
+                        const CapyObject *classDef, std::vector<uint8_t> *out) {
+      if (!out || !classDef || RawMemory.empty())
+        return false;
+
+      // 1. Get field metadata to obtain ElementSize and verify it's a vector
+      const auto *fieldInfo = FindFieldInfoRecursive(fieldName, classDef);
+      if (!fieldInfo || !fieldInfo->IsVector)
+        return false;
+
+      // 2. Get a raw pointer to the 24-byte std::vector header inside the
+      // instance memory
+      void *fieldPtr = GetFieldPtr(fieldName, classDef);
+      if (!fieldPtr)
+        return false;
+      auto *header = reinterpret_cast<VectorHeader *>(fieldPtr);
+
+      // 3. Calculate element count safely
+      size_t count = 0;
+      if (header->_M_start && header->_M_finish &&
+          header->_M_finish >= header->_M_start) {
+        size_t byteDiff = static_cast<const uint8_t *>(header->_M_finish) -
+                          static_cast<const uint8_t *>(header->_M_start);
+        count = byteDiff / fieldInfo->ElementSizeInBytes;
+      }
+
+      // 4. Allocate output blob: [size_t count] + [contiguous element bytes]
+      uint64_t totalSize =
+          sizeof(size_t) + (count * fieldInfo->ElementSizeInBytes);
+      out->resize(totalSize);
+
+      // 5. Write the 8-byte count header at the front
+      *reinterpret_cast<size_t *>(out->data()) = count;
+
+      // 6. Copy live element heap memory from the runtime vector into the
+      // output blob
+      if (count > 0 && header->_M_start) {
+        std::memcpy(out->data() + sizeof(size_t), header->_M_start,
+                    count * fieldInfo->ElementSizeInBytes);
+      }
+
+      return true;
+    }
+
+    void InitializeVectorField(const std::string &fieldName,
+                           const CapyObject *classDef,
+                           const std::vector<uint8_t> &serializedBlob,
+                           size_t elementSize) {
+      if (RawMemory.empty() || !classDef)
+        return;
+
+      // 1. Locate the field's memory pointer in RawMemory
+      void *fieldPtr = GetFieldPtr(fieldName, classDef);
+      if (!fieldPtr)
+        return;
+
+      // 2. Zero-initialize the 24-byte block, then cast to your VectorHeader
+      std::memset(fieldPtr, 0, sizeof(VectorHeader));
+      auto *header = reinterpret_cast<VectorHeader *>(fieldPtr);
+
+    // 3. Populate it if the blob contains valid header data
+      if (serializedBlob.size() >= sizeof(size_t)) {
+        size_t count = *reinterpret_cast<const size_t *>(serializedBlob.data());
+        const uint8_t *srcElements = serializedBlob.data() + sizeof(size_t);
+
+        // Validate that the blob contains enough bytes for all elements
+        size_t requiredBytes = sizeof(size_t) + (count * elementSize);
+        if (serializedBlob.size() < requiredBytes) {
+          return;
+        }
+
+        if (count > 0) {
+          void *heapMem = std::malloc(count * elementSize);
+          if (heapMem) {
+            if (srcElements) {
+              std::memcpy(heapMem, srcElements, count * elementSize);
+            }
+            // Assign using your VectorHeader pointers
+            header->_M_start = heapMem;
+            header->_M_finish = static_cast<uint8_t *>(heapMem) + (count * elementSize);
+            header->_M_end_of_storage = header->_M_finish;
+          }
+        }
+      }
     }
 
     // Method Ivoking
