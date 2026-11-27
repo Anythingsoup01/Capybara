@@ -63,7 +63,7 @@ void FileWatcher::AddRecursiveWatches(const std::filesystem::path &base_path) {
 
 void FileWatcher::Run() {
   constexpr size_t buffer_len =
-      4096 * (sizeof(struct inotify_event) + NAME_MAX + 1);
+    4096 * (sizeof(struct inotify_event) + NAME_MAX + 1);
   std::vector<char> buffer(buffer_len);
 
   struct StagedEvent {
@@ -96,38 +96,53 @@ void FileWatcher::Run() {
         while (i < length) {
           auto *event = reinterpret_cast<struct inotify_event *>(&buffer[i]);
 
-          if (event->len > 0) {
-            std::string filename = event->name;
-            std::filesystem::path dir_path;
-
-            {
-              std::lock_guard<std::mutex> lock(m_WDMutex);
-              auto it = m_WatchDescriptors.find(event->wd);
-              if (it != m_WatchDescriptors.end()) {
-                dir_path = it->second;
+          // Handle automatic cleanup when an existing watch is removed/ignored by OS
+          if (event->mask & IN_IGNORED) {
+            std::lock_guard<std::mutex> lock(m_WDMutex);
+            // Find and erase the stale watch descriptor mapping
+            for (auto map_it = m_WatchDescriptors.begin(); map_it != m_WatchDescriptors.end(); ++map_it) {
+              if (map_it->first == event->wd) {
+                m_WatchDescriptors.erase(map_it);
+                break;
               }
             }
+            i += sizeof(struct inotify_event) + event->len;
+            continue;
+          }
 
-            if (!dir_path.empty()) {
-              std::filesystem::path full_path = dir_path / filename;
+          std::string filename = event->len > 0 ? event->name : "";
+          std::filesystem::path dir_path;
 
-              if (event->mask & IN_ISDIR) {
-                if (event->mask & (IN_CREATE | IN_MOVED_TO)) {
-                  AddRecursiveWatches(full_path);
-                }
-              } else {
-                if (full_path.extension() == ".cpp" ||
-                    full_path.extension() == ".h") {
-                  FileChangeEvent::Type type = FileChangeEvent::Modified;
-                  if (event->mask & (IN_CREATE | IN_MOVED_TO))
-                    type = FileChangeEvent::Created;
-                  else if (event->mask & (IN_DELETE | IN_MOVED_FROM))
-                    type = FileChangeEvent::Deleted;
+          {
+            std::lock_guard<std::mutex> lock(m_WDMutex);
+            auto it = m_WatchDescriptors.find(event->wd);
+            if (it != m_WatchDescriptors.end()) {
+              dir_path = it->second;
+            }
+          }
 
-                  // Stage or update the timestamp for debouncing
-                  staging_events[full_path] = {
-                      type, std::chrono::steady_clock::now()};
-                }
+          if (!dir_path.empty()) {
+            std::filesystem::path full_path = filename.empty() ? dir_path : (dir_path / filename);
+
+            if (event->mask & IN_ISDIR) {
+              if (event->mask & (IN_CREATE | IN_MOVED_TO)) {
+                // Dynamically add watch for the newly created directory and its subdirectories
+                AddRecursiveWatches(full_path);
+              }
+            } else {
+              // Adjust extension filter to include .catprefab or general files as needed
+              if (full_path.extension() == ".cpp" ||
+                  full_path.extension() == ".h" ||
+                  full_path.extension() == ".catprefab") {
+                FileChangeEvent::Type type = FileChangeEvent::Modified;
+                if (event->mask & (IN_CREATE | IN_MOVED_TO))
+                  type = FileChangeEvent::Created;
+                else if (event->mask & (IN_DELETE | IN_MOVED_FROM))
+                  type = FileChangeEvent::Deleted;
+
+                // Stage or update the timestamp for debouncing
+                staging_events[full_path] = {
+                    type, std::chrono::steady_clock::now()};
               }
             }
           }
@@ -151,4 +166,5 @@ void FileWatcher::Run() {
     }
   }
 }
+
 } // namespace Capybara

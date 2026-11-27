@@ -458,6 +458,18 @@ struct CapyObject {
     return instance;
   }
 
+  void DestroyInstance(std::shared_ptr<Instance> instance) {
+    if (!instance || !instance->RawMemory.data())
+      return;
+
+    if (DestructorPointer) {
+      ((void (*)(void *))(DestructorPointer))(instance->RawMemory.data());
+    }
+
+    std::erase(m_Instances, instance);
+
+  }
+
   const std::vector<std::shared_ptr<Instance>> &GetInstances() const {
     return m_Instances;
   }
