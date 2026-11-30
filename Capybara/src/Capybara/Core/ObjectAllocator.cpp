@@ -43,7 +43,17 @@ ObjectAllocator::CreateCapyObject(void *dlHandle,
     obj->Methods.push_back(std::move(info));
   }
 
-  obj->ConstructorPointer = dlsym(dlHandle, layout.ConstructorName.c_str());
+  // The script's own exported constructor if it defines one out of line, else the generated
+  // CapyLifetime_* functions (see JITCompiler.cpp), as long as the class can be default-built.
+  obj->ConstructorPointer = layout.ConstructorName.empty() ? nullptr : dlsym(dlHandle, layout.ConstructorName.c_str());
+  void *generatedDestructor = nullptr;
+  if (!obj->ConstructorPointer) {
+    auto canConstruct = (bool (*)())dlsym(dlHandle, ("CapyLifetime_CanConstruct_" + layout.ClassName).c_str());
+    if (canConstruct && canConstruct()) {
+      obj->ConstructorPointer = dlsym(dlHandle, ("CapyLifetime_Construct_" + layout.ClassName).c_str());
+      generatedDestructor = dlsym(dlHandle, ("CapyLifetime_Destruct_" + layout.ClassName).c_str());
+    }
+  }
   if (obj->ConstructorPointer) {
     auto instance = std::make_shared<CapyObject::Instance>();
     instance->RawMemory.resize(layout.TotalSize, 0);
@@ -53,7 +63,13 @@ ObjectAllocator::CreateCapyObject(void *dlHandle,
 
     // 2. Extract and store default values safely
     for (auto &field : obj->Fields) {
-      if (!field.IsVector) {
+      field.IsString = !field.IsVector && (field.TypeName == "string" || field.TypeName == "std::string" ||
+                                           field.TypeName.rfind("basic_string<char", 0) == 0);
+      if (field.IsString) {
+        // The text itself, read while the temporary instance is alive.
+        const auto *text = reinterpret_cast<const std::string *>(instance->RawMemory.data() + field.ByteOffset);
+        field.DefaultValue.assign(text->begin(), text->end());
+      } else if (!field.IsVector) {
         // Primitive / Custom Struct: Direct byte copy from object memory
         // offset
         field.DefaultValue.resize(field.SizeInBytes, 0);
@@ -96,8 +112,11 @@ ObjectAllocator::CreateCapyObject(void *dlHandle,
     }
     // 3. Clean up: Run destructor on the temporary instance before
     // discarding it
-    if (layout.DestructorName.size() > 0) {
+    if (layout.DestructorName.size() > 0)
       obj->DestructorPointer = dlsym(dlHandle, layout.DestructorName.c_str());
+    if (!obj->DestructorPointer)
+      obj->DestructorPointer = generatedDestructor;
+    {
       if (obj->DestructorPointer) {
         ((void (*)(void *))(obj->DestructorPointer))(
             instance->RawMemory.data());

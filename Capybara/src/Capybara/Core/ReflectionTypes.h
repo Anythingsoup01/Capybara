@@ -73,6 +73,10 @@ struct FieldInfo {
   uint64_t ElementSizeInBytes = 0;
   uint64_t ElementCount = 0;
 
+  // A std::string: DefaultValue then holds its text (the object's own bytes would point into
+  // the temporary instance the defaults were read from).
+  bool IsString = false;
+
   std::vector<uint8_t> DefaultValue;
 };
 

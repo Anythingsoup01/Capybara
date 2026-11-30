@@ -6,18 +6,27 @@
 
 namespace Capybara {
 
-FileWatcher::~FileWatcher() {
+FileWatcher::~FileWatcher() { Stop(); }
+
+void FileWatcher::Stop() {
   m_Running = false;
-  if (m_Worker.joinable()) {
-    m_Worker.join();
-  }
+  if (m_Worker.joinable())
+    m_Worker.join(); // the worker wakes at least every 20 ms to check m_Running
 
   if (m_INotifyFD >= 0) {
     close(m_INotifyFD);
+    m_INotifyFD = -1;
   }
+  {
+    std::lock_guard<std::mutex> lock(m_WDMutex);
+    m_WatchDescriptors.clear();
+  }
+  std::lock_guard<std::mutex> lock(m_QueueMutex);
+  m_PendingEvents = {};
 }
 
 void FileWatcher::Init(const std::filesystem::path &watchPath) {
+  Stop(); // a previous project's watch
   m_RootPath = watchPath;
   m_Running = true;
   m_INotifyFD = inotify_init1(IN_NONBLOCK);
@@ -140,7 +149,21 @@ void FileWatcher::Run() {
                 else if (event->mask & (IN_DELETE | IN_MOVED_FROM))
                   type = FileChangeEvent::Deleted;
 
-                // Stage or update the timestamp for debouncing
+                // An edited header is reported as its source file: only .cpp files are
+                // compiled, so the script recompiles when either half changes. (Creating or
+                // deleting a header is still reported as itself.)
+                if (type == FileChangeEvent::Modified && full_path.extension() == ".h") {
+                  std::filesystem::path source = full_path;
+                  source.replace_extension(".cpp");
+                  if (std::filesystem::exists(source))
+                    full_path = source;
+                }
+
+                // Stage or update the timestamp for debouncing. A burst keeps its strongest
+                // type: a file created and then written is still "created".
+                auto staged = staging_events.find(full_path);
+                if (staged != staging_events.end() && type == FileChangeEvent::Modified)
+                  type = staged->second.type;
                 staging_events[full_path] = {
                     type, std::chrono::steady_clock::now()};
               }

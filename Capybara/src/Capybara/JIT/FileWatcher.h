@@ -18,7 +18,11 @@ public:
   FileWatcher() = default;
   ~FileWatcher();
 
+  // Starts watching (stopping any earlier watch first: re-initialising for another project
+  // must not replace a running worker thread, which would terminate the program).
   void Init(const std::filesystem::path &sourceDirectory);
+  // Stops the worker thread (joined), closes the inotify handle and drops pending events.
+  void Stop();
 
   std::vector<FileChangeEvent> Poll();
 private:

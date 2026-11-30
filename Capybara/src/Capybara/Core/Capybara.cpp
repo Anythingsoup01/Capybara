@@ -10,104 +10,173 @@
 
 namespace Capybara {
 
+namespace {
+
+// Each load dlopens a uniquely named copy (glibc caches handles by path, so reusing the name
+// would hand back the old code). Copies are deleted on unload; a crash or a missed shutdown
+// leaves them behind, so loading also sweeps any that aren't in use.
+void RemoveStaleCopies(const std::filesystem::path &original, const std::filesystem::path &keep) {
+  if (original.empty())
+    return;
+  std::error_code ec;
+  const std::string suffix = "_" + original.filename().string();
+  for (const auto &entry : std::filesystem::directory_iterator(original.parent_path(), ec)) {
+    const std::string name = entry.path().filename().string();
+    if (name.rfind("temp_", 0) == 0 && name.size() > suffix.size() &&
+        name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0 && entry.path() != keep)
+      std::filesystem::remove(entry.path(), ec);
+  }
+}
+
+std::filesystem::path UniqueCopy(const std::filesystem::path &original) {
+  const auto stamp = std::chrono::high_resolution_clock::now().time_since_epoch().count();
+  std::filesystem::path copy = original.parent_path() / ("temp_" + std::to_string(stamp) + "_" + original.filename().string());
+  std::filesystem::copy_file(original, copy, std::filesystem::copy_options::overwrite_existing);
+  return copy;
+}
+
+} // namespace
+
 void Capybara::Init() {
   if (elf_version(EV_CURRENT) == EV_NONE) {
-    std::runtime_error("ELF library failed to initialize! 'EV_NONE'");
+    throw std::runtime_error("ELF library failed to initialize! 'EV_NONE'");
   }
 }
 
 void Capybara::Shutdown() {
+  Jit::Shutdown();
+  UnloadLibrary();
+  UnloadExternalLibrary();
 }
 
-void Capybara::LoadLibrary(const std::filesystem::path &libPath) {
-  UnloadLibrary();
+// The script core (internal calls live here) is only reloaded when its file changed: a
+// script hot-reload keeps it, and its bound internal calls, as they are.
+void Capybara::LoadExternalLibrary() {
+  if (m_ExternalBinaryPath.empty())
+    return;
+  std::error_code ec;
+  const auto writeTime = std::filesystem::last_write_time(m_ExternalBinaryPath, ec);
+  if (m_ExternalLibraryHandle && !ec && writeTime == m_ExternalWriteTime)
+    return;
+  UnloadExternalLibrary();
+  RemoveStaleCopies(m_ExternalBinaryPath, {});
 
-  auto timestamp = std::chrono::high_resolution_clock::now().time_since_epoch().count();
-  std::filesystem::path tempLibPath = m_ExternalBinaryPath.parent_path() / ("temp_" + std::to_string(timestamp) + "_" + m_ExternalBinaryPath.filename().string());
-
-  std::filesystem::copy_file(m_ExternalBinaryPath, tempLibPath, std::filesystem::copy_options::overwrite_existing);
-
-  if (!m_ExternalBinaryPath.empty()) {
-    m_ExternalLibraryHandle = dlopen(tempLibPath.c_str(), RTLD_NOW | RTLD_GLOBAL);
-    if (!m_ExternalLibraryHandle) {
-      const char* err = dlerror();
-      throw std::runtime_error(err ? err : "Unknown dlopen error");
-    }
-
-    for (const auto& [name, hostFnPtr] : m_InternalCallMap) {
-      // dlsym returns a pointer TO the global function pointer variable in the .so
-      void** symbolLoc = reinterpret_cast<void**>(dlsym(m_ExternalLibraryHandle, name.c_str()));
-      if (symbolLoc) {
-        *symbolLoc = hostFnPtr;
-        std::cout << "Successfully bound internal call: " << name << "\n";
-      } else {
-        std::cerr << "Failed to bind: " << name << " -> " << dlerror() << "\n";
-      }
-    }
+  std::filesystem::path tempLibPath = UniqueCopy(m_ExternalBinaryPath);
+  m_ExternalLibraryHandle = dlopen(tempLibPath.c_str(), RTLD_NOW | RTLD_GLOBAL);
+  if (!m_ExternalLibraryHandle) {
+    const char *err = dlerror();
+    std::filesystem::remove(tempLibPath, ec);
+    throw std::runtime_error(err ? err : "Unknown dlopen error");
   }
-
   m_TempExternalLibPath = tempLibPath;
+  m_ExternalWriteTime = writeTime;
 
-  if (!std::filesystem::exists(libPath)) {
-    if (!Jit::ForceCompilation())
-      throw std::runtime_error("JIT Failed initial compilation!");
+  // dlsym returns a pointer TO the global function pointer variable in the .so
+  size_t bound = 0;
+  for (const auto &[name, hostFnPtr] : m_InternalCallMap) {
+    void **symbolLoc = reinterpret_cast<void **>(dlsym(m_ExternalLibraryHandle, name.c_str()));
+    if (symbolLoc) {
+      *symbolLoc = hostFnPtr;
+      ++bound;
+    } else {
+      std::cerr << "Capybara: failed to bind internal call " << name << " -> " << dlerror() << "\n";
+    }
+  }
+  std::cout << "Capybara: bound " << bound << "/" << m_InternalCallMap.size() << " internal calls\n";
+}
+
+void Capybara::UnloadExternalLibrary() {
+  if (!m_ExternalLibraryHandle)
+    return;
+  dlclose(m_ExternalLibraryHandle);
+  m_ExternalLibraryHandle = nullptr;
+  std::error_code ec;
+  if (!m_TempExternalLibPath.empty())
+    std::filesystem::remove(m_TempExternalLibPath, ec);
+  m_TempExternalLibPath.clear();
+}
+
+bool Capybara::LoadLibrary(const std::filesystem::path &libPath) {
+  UnloadLibrary();
+  try {
+    LoadExternalLibrary();
+  } catch (const std::exception &e) {
+    std::cerr << "Capybara: couldn't load the script core: " << e.what() << "\n";
+    return false;
   }
 
-  tempLibPath = libPath.parent_path() / ("temp_" + std::to_string(timestamp) + "_" + libPath.filename().string());
+  // A project with no scripts has nothing to build: not an error. The first script added
+  // compiles through the file watcher and loads on the next reload.
+  if (!Jit::HasSourceFiles())
+    return false;
+  // Scripts edited while the editor was closed (or a changed script core) are rebuilt here;
+  // unchanged ones keep their objects. Compile errors go to the diagnostic callback, and the last
+  // good library (if any) still loads.
+  if (!Jit::CompileOutdated() || !std::filesystem::exists(libPath))
+    return false;
 
-  std::filesystem::copy_file(libPath, tempLibPath, std::filesystem::copy_options::overwrite_existing);
-
-  // Load the unique temporary copy instead
+  RemoveStaleCopies(libPath, {});
+  // Load a unique temporary copy, so the JIT can rewrite the original meanwhile.
+  std::filesystem::path tempLibPath;
+  try {
+    tempLibPath = UniqueCopy(libPath);
+  } catch (const std::exception &e) {
+    std::cerr << "Capybara: couldn't copy " << libPath << ": " << e.what() << "\n";
+    return false;
+  }
   m_LibraryHandle = dlopen(tempLibPath.c_str(), RTLD_NOW);
   if (!m_LibraryHandle) {
-    UnloadLibrary();
-    const char* err = dlerror();
-    throw std::runtime_error(err ? err : "Unknown dynamic linking error (dlopen returned null)");
+    const char *err = dlerror();
+    std::cerr << "Capybara: couldn't load the scripts: " << (err ? err : "dlopen returned null") << "\n";
+    std::error_code ec;
+    std::filesystem::remove(tempLibPath, ec);
+    return false;
   }
-
-  // Store temp path so you can clean it up later during UnloadLibrary()
   m_TempLibraryPath = tempLibPath;
+  ++m_Generation;
 
-  LibraryLoader loader(libPath);
+  // Reflect over the copy that was loaded: the original may already be a newer build.
+  Jit::ReportProgress("Reading script types");
+  try {
+    LibraryLoader loader(tempLibPath);
 
-  const auto &rawClasses = loader.GetClasses();
-  for (const auto &[className, layout] : rawClasses) {
-    auto capyObj = ObjectAllocator::CreateCapyObject(m_LibraryHandle, layout);
-    m_LoadedClasses[className] = capyObj;
-  }
-
-  for (const auto &[className, classLayout] : rawClasses) {
-    auto capyObj = m_LoadedClasses[className];
-    if (capyObj) {
-      PostProcessInheritance(capyObj, classLayout, m_LoadedClasses);
+    const auto &rawClasses = loader.GetClasses();
+    for (const auto &[className, layout] : rawClasses) {
+      auto capyObj = ObjectAllocator::CreateCapyObject(m_LibraryHandle, layout);
+      m_LoadedClasses[className] = capyObj;
     }
+
+    for (const auto &[className, classLayout] : rawClasses) {
+      auto capyObj = m_LoadedClasses[className];
+      if (capyObj) {
+        PostProcessInheritance(capyObj, classLayout, m_LoadedClasses);
+      }
+    }
+  } catch (const std::exception &e) {
+    std::cerr << "Capybara: couldn't read the script types: " << e.what() << "\n";
+    UnloadLibrary();
+    return false;
   }
+  return true;
 }
 
-void Capybara::ReloadLibrary(const std::filesystem::path &libPath) {
-  LoadLibrary(libPath);
+bool Capybara::ReloadLibrary(const std::filesystem::path &libPath) {
+  return LoadLibrary(libPath);
 }
 
+// Unloads the scripts (the script core stays loaded; see LoadExternalLibrary). Everything
+// taken from the old library (CapyObjects, method/constructor pointers, instances' memory) is
+// invalid afterwards: GetGeneration() changes with every load, for holders to check.
 void Capybara::UnloadLibrary() {
+  m_LoadedClasses.clear();
   if (m_LibraryHandle) {
-    m_LoadedClasses.clear();
     dlclose(m_LibraryHandle);
     m_LibraryHandle = nullptr;
-
-    if (!m_TempLibraryPath.empty() && std::filesystem::exists(m_TempLibraryPath)) {
-      std::filesystem::remove(m_TempLibraryPath);
-      m_TempLibraryPath.clear();
-    }
   }
-
-  if (m_ExternalLibraryHandle) {
-    dlclose(m_ExternalLibraryHandle);
-    m_ExternalLibraryHandle = nullptr;
-    if (!m_TempExternalLibPath.empty() && std::filesystem::exists(m_TempExternalLibPath)) {
-      std::filesystem::remove(m_TempExternalLibPath);
-      m_TempExternalLibPath.clear();
-    }
-  }
+  std::error_code ec;
+  if (!m_TempLibraryPath.empty())
+    std::filesystem::remove(m_TempLibraryPath, ec);
+  m_TempLibraryPath.clear();
 }
 
 std::shared_ptr<CapyObject> Capybara::GetClass(const std::string& className) {

@@ -2,7 +2,24 @@
 
 #include "FileWatcher.h"
 
+#include <functional>
+
 namespace Capybara {
+
+// One compiler/linker message about a script, parsed from g++'s output.
+struct CompileDiagnostic {
+  enum class Severity { Error, Warning, Note };
+
+  std::filesystem::path File; // empty for linker errors
+  int Line = 0;               // 0 when there's no position (linker errors)
+  int Column = 0;
+  Severity Level = Severity::Error;
+  std::string Message;
+};
+
+using DiagnosticCallback = std::function<void(const CompileDiagnostic &)>;
+// What the compiler is doing ("Compiling Player.cpp", "Linking scripts"), e.g. for a loading screen.
+using ProgressCallback = std::function<void(const std::string &)>;
 
 class JitCompiler {
 public:
@@ -22,25 +39,69 @@ public:
   }
 
   bool ForceCompilation();
+  // Compiles the scripts whose object is missing or older than the source or any header it
+  // includes (from g++'s dependency files), and relinks if anything changed. Everything is
+  // rebuilt when the compile flags change. True if a library is there to load afterwards.
+  bool CompileOutdated();
+  bool HasSourceFiles() const; // any script source outside the build directory
 
   bool ProcessChanges(const std::vector<FileChangeEvent> &changes);
+
+  // Called for every error and warning from compiling and linking scripts (notes are skipped).
+  // Each compile/link batch reports a message once, even if several sources share a header.
+  void SetDiagnosticCallback(DiagnosticCallback callback) { m_OnDiagnostic = std::move(callback); }
+  void SetProgressCallback(ProgressCallback callback) { m_OnProgress = std::move(callback); }
+  void ReportProgress(const std::string &step) const {
+    if (m_OnProgress)
+      m_OnProgress(step);
+  }
+
+  // How many errors the last batch (ForceCompilation / ProcessChanges) had.
+  int GetLastErrorCount() const { return m_LastErrorCount; }
 
 private:
   std::filesystem::path GetObjectPath(const std::filesystem::path &srcPath);
 
   bool CompileSingleFile(const std::filesystem::path &srcPath, const std::filesystem::path &objPath);
+  // The .cpp + its lifetime companion. `onlyIfOutOfDate` skips whichever is up to date;
+  // `compiledAny` (if given) is set when something was compiled.
+  bool CompileScript(const std::filesystem::path &srcPath, bool onlyIfOutOfDate = false, bool *compiledAny = nullptr);
+  bool IsOutOfDate(const std::filesystem::path &srcPath, const std::filesystem::path &objPath) const;
+  std::string FlagsSignature() const;
 
-  void CleanupOrphanBinaries();
+  bool IsInBuildDir(const std::filesystem::path &path) const;
+  std::filesystem::path LifetimeSourcePath(const std::filesystem::path &srcPath);
+  std::filesystem::path LifetimeObjectPath(const std::filesystem::path &srcPath);
+
+  int CleanupOrphanBinaries(); // returns how many objects it removed
 
   void GenerateCompileCommands();
 
   bool LinkAll();
+
+  // Runs a command with stdout+stderr captured and reports what it printed. Returns the exit code.
+  int RunAndReport(const std::string &cmd);
+  static std::string Capture(const std::string &cmd); // stdout only
+  bool ReportUnresolvedSymbols(const std::filesystem::path &library);
+  void BeginBatch();
 
 private:
   std::filesystem::path m_ExternalBinaryPath = "";
   std::filesystem::path m_ExternalIncludePath = "";
   std::filesystem::path m_BuildDir = "";
   std::filesystem::path m_SourcePath = "";
+  // When each script (source + header) was last compiled successfully, to skip rebuilds
+  // when nothing changed (e.g. the watcher echoing a file Capybara itself wrote).
+  std::unordered_map<std::filesystem::path, std::filesystem::file_time_type> m_CompiledWriteTimes;
+
+  DiagnosticCallback m_OnDiagnostic;
+  ProgressCallback m_OnProgress;
+  std::unordered_set<std::string> m_ReportedThisBatch;
+  int m_LastErrorCount = 0;
+
+  // Symbols the script core defines, for ReportUnresolvedSymbols (refreshed when it's rebuilt).
+  std::unordered_set<std::string> m_CoreSymbols;
+  std::filesystem::file_time_type m_CoreSymbolsTime{};
 };
 
 } // namespace Capybara

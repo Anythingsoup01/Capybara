@@ -1,10 +1,351 @@
 #include "Capybara/cpch.h"
 #include <fstream>
+#include <regex>
+#include <sstream>
+#include <sys/wait.h>
+#include <cxxabi.h>
 #include "JITCompiler.h"
 
 namespace Capybara {
 
+// ---------------------------------------------------------------------------------------------
+// Script lifetime: Capybara constructs and destroys script objects through exported functions.
+// A script's own constructor/destructor work when defined out of line in its .cpp; for every
+// other script (most: they're optional), a generated companion file in the build directory
+// exports CapyLifetime_Construct_<Class> / CapyLifetime_Destruct_<Class>, which call the
+// compiler's (or the user's inline) constructor and destructor. The user's files are never
+// changed, and diagnostics keep pointing at their real lines.
+// ---------------------------------------------------------------------------------------------
+namespace {
+
+std::string ReadFile(const std::filesystem::path &path) {
+  std::ifstream in(path, std::ios::binary);
+  std::stringstream ss;
+  ss << in.rdbuf();
+  return ss.str();
+}
+
+bool WriteFile(const std::filesystem::path &path, const std::string &text) {
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  out << text;
+  return (bool)out;
+}
+
+// The text with comments and string/char literals replaced by spaces (newlines kept), so
+// searches don't match inside them and offsets still line up with the original.
+std::string Blank(const std::string &s) {
+  std::string out = s;
+  size_t i = 0;
+  while (i < s.size()) {
+    if (s.compare(i, 2, "//") == 0) {
+      while (i < s.size() && s[i] != '\n')
+        out[i++] = ' ';
+    } else if (s.compare(i, 2, "/*") == 0) {
+      size_t end = s.find("*/", i + 2);
+      end = end == std::string::npos ? s.size() : end + 2;
+      for (; i < end; ++i)
+        if (s[i] != '\n')
+          out[i] = ' ';
+    } else if (s[i] == '"' || s[i] == '\'') {
+      const char quote = s[i++];
+      while (i < s.size() && s[i] != quote && s[i] != '\n') {
+        if (s[i] == '\\' && i + 1 < s.size())
+          out[i++] = ' ';
+        out[i++] = ' ';
+      }
+      ++i;
+    } else {
+      ++i;
+    }
+  }
+  return out;
+}
+
+struct ScriptClassDecl {
+  std::string Name;
+  std::string Qualified; // with its namespaces, e.g. CatEngine::PlayerHealth
+  bool IsStruct = false;
+  size_t BodyOpen = 0;   // offset of '{'
+  size_t BodyClose = 0;  // offset of the matching '}'
+};
+
+bool IsIdentChar(char c) { return std::isalnum((unsigned char)c) || c == '_'; }
+
+// Namespace-level class/struct definitions with a base class (script classes derive from
+// Object). Plain structs are left alone so aggregate initialization keeps working, and
+// templates are skipped.
+std::vector<ScriptClassDecl> FindScriptClasses(const std::string &code) {
+  struct Scope {
+    enum Kind { Namespace, Class, Other } Kind;
+    std::string Name;
+    int Index = -1; // into the result, for classes
+  };
+  std::vector<ScriptClassDecl> found;
+  std::vector<Scope> scopes;
+  bool afterTemplate = false, afterEnum = false;
+
+  auto inNamespaceScope = [&] {
+    for (const Scope &sc : scopes)
+      if (sc.Kind != Scope::Namespace)
+        return false;
+    return true;
+  };
+  auto readIdent = [&](size_t &i) {
+    while (i < code.size() && std::isspace((unsigned char)code[i]))
+      ++i;
+    size_t start = i;
+    while (i < code.size() && (IsIdentChar(code[i]) || code[i] == ':'))
+      ++i;
+    return code.substr(start, i - start);
+  };
+  auto skipSpace = [&](size_t &i) {
+    while (i < code.size() && std::isspace((unsigned char)code[i]))
+      ++i;
+  };
+
+  size_t i = 0;
+  while (i < code.size()) {
+    const char c = code[i];
+    if (IsIdentChar(c) && (i == 0 || !IsIdentChar(code[i - 1]))) {
+      size_t j = i;
+      while (j < code.size() && IsIdentChar(code[j]))
+        ++j;
+      const std::string word = code.substr(i, j - i);
+      if (word == "template") {
+        afterTemplate = true;
+      } else if (word == "enum") {
+        afterEnum = true;
+      } else if (word == "namespace") {
+        size_t k = j;
+        std::string name = readIdent(k);
+        skipSpace(k);
+        if (k < code.size() && code[k] == '{') {
+          scopes.push_back({Scope::Namespace, name});
+          i = k + 1;
+          continue;
+        }
+      } else if ((word == "class" || word == "struct") && !afterEnum) {
+        size_t k = j;
+        skipSpace(k);
+        // __attribute__((...)) / alignas(...) before the name
+        while (k < code.size() && (code.compare(k, 13, "__attribute__") == 0 || code.compare(k, 7, "alignas") == 0)) {
+          size_t open = code.find('(', k);
+          if (open == std::string::npos)
+            break;
+          int depth = 0;
+          size_t m = open;
+          for (; m < code.size(); ++m) {
+            if (code[m] == '(')
+              ++depth;
+            else if (code[m] == ')' && --depth == 0)
+              break;
+          }
+          k = m + 1;
+          skipSpace(k);
+        }
+        size_t nameStart = k;
+        while (k < code.size() && IsIdentChar(code[k]))
+          ++k;
+        const std::string name = code.substr(nameStart, k - nameStart);
+        skipSpace(k);
+        if (code.compare(k, 5, "final") == 0 && (k + 5 >= code.size() || !IsIdentChar(code[k + 5]))) {
+          k += 5;
+          skipSpace(k);
+        }
+        bool hasBase = false;
+        if (k < code.size() && code[k] == ':' && (k + 1 >= code.size() || code[k + 1] != ':')) {
+          hasBase = true;
+          while (k < code.size() && code[k] != '{' && code[k] != ';')
+            ++k;
+        }
+        if (!name.empty() && k < code.size() && code[k] == '{') {
+          Scope scope{Scope::Class, name};
+          if (hasBase && !afterTemplate && inNamespaceScope()) {
+            std::string qualified;
+            for (const Scope &sc : scopes)
+              qualified += sc.Name + "::";
+            found.push_back({name, qualified + name, word == "struct", k, 0});
+            scope.Index = (int)found.size() - 1;
+          }
+          scopes.push_back(scope);
+          afterTemplate = afterEnum = false;
+          i = k + 1;
+          continue;
+        }
+        afterTemplate = afterEnum = false;
+      }
+      i = j;
+      continue;
+    }
+    if (c == '{') {
+      scopes.push_back({Scope::Other, ""});
+      afterTemplate = afterEnum = false;
+    } else if (c == '}') {
+      if (!scopes.empty()) {
+        if (scopes.back().Index >= 0)
+          found[scopes.back().Index].BodyClose = i;
+        scopes.pop_back();
+      }
+    } else if (c == ';') {
+      afterTemplate = afterEnum = false;
+    }
+    ++i;
+  }
+  // Drop any whose body never closed (a half-typed file).
+  std::vector<ScriptClassDecl> complete;
+  for (const auto &decl : found)
+    if (decl.BodyClose > decl.BodyOpen)
+      complete.push_back(decl);
+  return complete;
+}
+
+// The companion source for a script's header: one constructor/destructor pair per script class.
+// Classes that can't be default-constructed (abstract, or only constructors with parameters)
+// report CanConstruct() = false and are never instantiated by Capybara.
+std::string LifetimeSource(const std::filesystem::path &headerPath, const std::vector<ScriptClassDecl> &classes) {
+  std::string out;
+  out += "// Generated by Capybara from " + headerPath.filename().string() + ". Not user code: it is\n";
+  out += "// rewritten on every compile of the script.\n";
+  out += "#include \"" + std::filesystem::absolute(headerPath).string() + "\"\n\n";
+  out += "#include <new>\n#include <type_traits>\n\n";
+  out += "#define CAPY_LIFETIME_EXPORT extern \"C\" __attribute__((visibility(\"default\")))\n\n";
+  // Emits (by taking the address of) whichever of these hooks the class has. A template, so a
+  // missing hook is simply skipped (the requires-check is only lenient on dependent types).
+  // A store to a volatile is never optimised away, so the hook's address (and so the hook) must
+  // exist; a bare (void)&T::Hook is discarded without emitting anything.
+  out += "template <typename P> void CapyKeep(P pointer) {\n  static P volatile sink;\n  sink = pointer;\n}\n\n";
+  out += "template <typename T> void CapyKeepHooks() {\n";
+  for (const char *hook : {"OnCreate", "OnStart", "Start", "OnUpdate", "Update", "OnFixedUpdate", "OnDestroy",
+                           "OnInspectorGUI", "OnDrawGizmos", "OnDrawGizmosSelected", "OnSceneGUI", "OnEditorUpdate",
+                           "OnValidate"})
+    out += std::string("  if constexpr (requires { &T::") + hook + "; }) CapyKeep(&T::" + hook + ");\n";
+  out += "}\n\n";
+  for (const auto &decl : classes) {
+    const std::string type = "::" + decl.Qualified;
+    out += "CAPY_LIFETIME_EXPORT bool CapyLifetime_CanConstruct_" + decl.Name + "() {\n";
+    out += "  return std::is_default_constructible_v<" + type + ">;\n}\n";
+    out += "CAPY_LIFETIME_EXPORT void CapyLifetime_Construct_" + decl.Name + "(void *memory) {\n";
+    out += "  if constexpr (std::is_default_constructible_v<" + type + ">)\n";
+    out += "    ::new (memory) " + type + "();\n}\n";
+    // Hooks the engine calls by name: one defined inside the class body is inline, so it isn't
+    // emitted unless used. Instantiating CapyKeepHooks for the class takes their addresses.
+    out += "template void CapyKeepHooks<" + type + ">();\n";
+    out += "CAPY_LIFETIME_EXPORT void CapyLifetime_Destruct_" + decl.Name + "(void *memory) {\n";
+    out += "  if constexpr (std::is_destructible_v<" + type + ">)\n";
+    out += "    static_cast<" + type + " *>(memory)->~" + decl.Name + "();\n}\n\n";
+  }
+  return out;
+}
+
+// One g++/ld output line as a diagnostic, if it is one:
+//   /path/File.cpp:12:5: error: expected ';' before '}' token
+//   /usr/bin/ld: /path/File.o: in function `X::Y()': File.cpp:(.text+0x1c): undefined reference to `Z'
+bool ParseDiagnostic(const std::string &line, CompileDiagnostic &out) {
+  static const std::regex compiler(R"(^(.+?):(\d+):(\d+): (fatal error|error|warning|note): (.*)$)");
+  static const std::regex compilerNoColumn(R"(^(.+?):(\d+): (fatal error|error|warning|note): (.*)$)");
+  static const std::regex linker(R"(^(?:.*/)?(?:ld|collect2)(?:\.\w+)?: (?:error: )?(.*)$)");
+  auto severity = [](const std::string &s) {
+    return s == "warning" ? CompileDiagnostic::Severity::Warning
+         : s == "note"    ? CompileDiagnostic::Severity::Note
+                          : CompileDiagnostic::Severity::Error;
+  };
+  std::smatch m;
+  if (std::regex_match(line, m, compiler)) {
+    out = {m[1].str(), std::stoi(m[2].str()), std::stoi(m[3].str()), severity(m[4].str()), m[5].str()};
+    return true;
+  }
+  if (std::regex_match(line, m, compilerNoColumn)) {
+    out = {m[1].str(), std::stoi(m[2].str()), 0, severity(m[3].str()), m[4].str()};
+    return true;
+  }
+  if (std::regex_match(line, m, linker)) {
+    std::string message = m[1].str();
+    // "x.o: in function `...':" only introduces the next line; the summary line is noise
+    if (message.find(": in function") != std::string::npos ||
+        message.find("ld returned") != std::string::npos)
+      return false;
+    out = {{}, 0, 0, CompileDiagnostic::Severity::Error, message};
+    return true;
+  }
+  // "File.cpp:(.text+0x1c): undefined reference to `Z'" (the linker's per-reference line)
+  static const std::regex reference(R"(^(.+?):\(\.[^)]*\): (.*)$)");
+  if (std::regex_match(line, m, reference)) {
+    out = {m[1].str(), 0, 0, CompileDiagnostic::Severity::Error, m[2].str()};
+    return true;
+  }
+  return false;
+}
+
+// The newest write time of a script's source and header.
+std::filesystem::file_time_type ScriptWriteTime(const std::filesystem::path &sourcePath) {
+  std::error_code ec;
+  auto newest = std::filesystem::last_write_time(sourcePath, ec);
+  std::filesystem::path headerPath = sourcePath;
+  headerPath.replace_extension(".h");
+  if (std::filesystem::exists(headerPath, ec)) {
+    auto h = std::filesystem::last_write_time(headerPath, ec);
+    if (!ec && h > newest)
+      newest = h;
+  }
+  return newest;
+}
+
+} // namespace
+
+void JitCompiler::BeginBatch() {
+  m_ReportedThisBatch.clear();
+  m_LastErrorCount = 0;
+}
+
+int JitCompiler::RunAndReport(const std::string &cmd) {
+  // 2>&1 so errors come through the pipe; no colour codes in the captured text.
+  // LC_ALL=C: plain ASCII quotes in messages (g++ localises them otherwise).
+  FILE *pipe = popen(("LC_ALL=C " + cmd + " -fdiagnostics-color=never 2>&1").c_str(), "r");
+  if (!pipe)
+    return std::system(cmd.c_str());
+  std::string output;
+  char buffer[4096];
+  while (size_t n = std::fread(buffer, 1, sizeof(buffer), pipe))
+    output.append(buffer, n);
+  const int status = pclose(pipe);
+  const int exitCode = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+
+  std::istringstream lines(output);
+  for (std::string line; std::getline(lines, line);) {
+    CompileDiagnostic diagnostic;
+    if (!ParseDiagnostic(line, diagnostic) || diagnostic.Level == CompileDiagnostic::Severity::Note)
+      continue;
+    // A header's error comes once per source that includes it: report it once.
+    const std::string key = diagnostic.File.string() + ":" + std::to_string(diagnostic.Line) + ":" +
+                            std::to_string(diagnostic.Column) + ":" + diagnostic.Message;
+    if (!m_ReportedThisBatch.insert(key).second)
+      continue;
+    if (diagnostic.Level == CompileDiagnostic::Severity::Error)
+      ++m_LastErrorCount;
+    if (m_OnDiagnostic)
+      m_OnDiagnostic(diagnostic);
+    else
+      std::cerr << line << "\n";
+  }
+  return exitCode;
+}
+
+bool JitCompiler::HasSourceFiles() const {
+  std::error_code ec;
+  if (!std::filesystem::exists(m_SourcePath, ec))
+    return false;
+  for (auto it = std::filesystem::recursive_directory_iterator(m_SourcePath, ec);
+       it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+    if (ec)
+      break;
+    if (it->is_regular_file(ec) && it->path().extension() == ".cpp" && !IsInBuildDir(it->path()))
+      return true;
+  }
+  return false;
+}
+
 bool JitCompiler::ForceCompilation() {
+  BeginBatch();
   std::vector<std::string> sourceFiles;
 
   if (!std::filesystem::exists(m_SourcePath)) {
@@ -16,20 +357,18 @@ bool JitCompiler::ForceCompilation() {
     std::filesystem::create_directory(m_BuildDir);
   }
 
-  // 1. Recursively scan all subdirectories for .cpp files
+  // 1. Recursively scan all subdirectories for .cpp files (not the build directory's own)
   for (const auto& entry : std::filesystem::recursive_directory_iterator(m_SourcePath)) {
-    if (entry.is_regular_file() && entry.path().extension() == ".cpp") {
+    if (entry.is_regular_file() && entry.path().extension() == ".cpp" && !IsInBuildDir(entry.path())) {
       sourceFiles.push_back(entry.path().string());
     }
   }
 
-  if (sourceFiles.empty()) {
-    std::cerr << "JIT Warning: No source files found in " << m_SourcePath << "\n";
-    return false;
-  }
+  if (sourceFiles.empty())
+    return false; // nothing to build (a project without scripts yet)
 
   for (const auto& src : sourceFiles) {
-    CompileSingleFile(src, GetObjectPath(src));
+    CompileScript(src);
   }
 
   if (!LinkAll())
@@ -40,19 +379,22 @@ bool JitCompiler::ForceCompilation() {
 
 bool JitCompiler::ProcessChanges(const std::vector<FileChangeEvent> &changes) {
   if (changes.empty()) return false;
+  BeginBatch();
 
   bool needRelink = false;
   bool sourceTopologyChanged = true;
 
   for (const auto &change : changes) {
-    if (change.Path.extension() != ".cpp")
+    // Generated companions live in the build directory: never treated as scripts.
+    if (change.Path.extension() != ".cpp" || IsInBuildDir(change.Path))
       continue;
     std::filesystem::path objPath = GetObjectPath(change.Path);
 
     if (change.type == FileChangeEvent::Deleted) {
-      if (std::filesystem::exists(objPath)) {
-        std::filesystem::remove(objPath);
-      }
+      std::error_code ec;
+      std::filesystem::remove(objPath, ec);
+      std::filesystem::remove(LifetimeObjectPath(change.Path), ec);
+      std::filesystem::remove(LifetimeSourcePath(change.Path), ec);
       needRelink = true;
       sourceTopologyChanged = true;
     } else {
@@ -60,7 +402,15 @@ bool JitCompiler::ProcessChanges(const std::vector<FileChangeEvent> &changes) {
         sourceTopologyChanged = true;
       }
 
-      if (CompileSingleFile(change.Path, objPath)) {
+      // A save that changed nothing (or an event for a file already compiled) is skipped.
+      if (change.type == FileChangeEvent::Modified) {
+        auto compiled = m_CompiledWriteTimes.find(change.Path);
+        if (compiled != m_CompiledWriteTimes.end() && compiled->second == ScriptWriteTime(change.Path) &&
+            std::filesystem::exists(objPath))
+          continue; // nothing changed since it was last compiled
+      }
+
+      if (CompileScript(change.Path)) {
         needRelink = true;
       }
     }
@@ -100,38 +450,216 @@ std::filesystem::path JitCompiler::GetObjectPath(const std::filesystem::path &sr
   return m_BuildDir / flat_name;
 }
 
+bool JitCompiler::IsInBuildDir(const std::filesystem::path &path) const {
+  if (m_BuildDir.empty())
+    return false;
+  const std::string build = std::filesystem::absolute(m_BuildDir).lexically_normal().string();
+  const std::string p = std::filesystem::absolute(path).lexically_normal().string();
+  return p.size() > build.size() && p.compare(0, build.size(), build) == 0 &&
+         (p[build.size()] == '/' || p[build.size()] == '\\');
+}
+
+std::filesystem::path JitCompiler::LifetimeSourcePath(const std::filesystem::path &srcPath) {
+  std::filesystem::path obj = GetObjectPath(srcPath);
+  return m_BuildDir / "gen" / (obj.stem().string() + ".lifetime.cpp");
+}
+
+std::filesystem::path JitCompiler::LifetimeObjectPath(const std::filesystem::path &srcPath) {
+  std::filesystem::path obj = GetObjectPath(srcPath);
+  return m_BuildDir / (obj.stem().string() + ".lifetime.o");
+}
+
+// Out of date: no object, or the source or any file in its dependency list (written by g++'s
+// -MMD on the last compile) is newer than the object, or is gone.
+bool JitCompiler::IsOutOfDate(const std::filesystem::path &srcPath, const std::filesystem::path &objPath) const {
+  std::error_code ec;
+  if (!std::filesystem::exists(objPath, ec))
+    return true;
+  const auto objTime = std::filesystem::last_write_time(objPath, ec);
+  if (ec)
+    return true;
+
+  std::vector<std::filesystem::path> inputs{srcPath};
+  std::filesystem::path depPath = objPath;
+  depPath += ".d";
+  if (std::filesystem::exists(depPath, ec)) {
+    // "obj.o: src.cpp a.h \\\n b.h": everything after the first ": ", backslash-escaped spaces kept.
+    const std::string text = ReadFile(depPath);
+    size_t start = text.find(": ");
+    std::string token;
+    for (size_t i = start == std::string::npos ? text.size() : start + 2; i <= text.size(); ++i) {
+      const char c = i < text.size() ? text[i] : '\n';
+      if (c == '\\' && i + 1 < text.size() && text[i + 1] == ' ') {
+        token += ' ';
+        ++i;
+      } else if (c == '\\' && i + 1 < text.size() && text[i + 1] == '\n') {
+        ++i; // line continuation
+      } else if (std::isspace((unsigned char)c)) {
+        if (!token.empty())
+          inputs.emplace_back(token);
+        token.clear();
+        if (c == '\n' && i + 1 < text.size() && text.find(": ", i) != std::string::npos &&
+            text.compare(i + 1, 1, " ") != 0)
+          break; // (-MP phony targets would follow; not used, but stop at the rule's end)
+      } else {
+        token += c;
+      }
+    }
+  } else { // compiled before dependency files existed: the source and its own header
+    std::filesystem::path header = srcPath;
+    header.replace_extension(".h");
+    if (std::filesystem::exists(header, ec))
+      inputs.push_back(header);
+  }
+
+  for (const auto &input : inputs) {
+    // Gone (a header that was removed or renamed) or newer than the object: rebuild.
+    if (!std::filesystem::exists(input, ec) || std::filesystem::last_write_time(input, ec) > objTime)
+      return true;
+  }
+  return false;
+}
+
+bool JitCompiler::CompileOutdated() {
+  BeginBatch();
+  std::error_code ec;
+  if (!std::filesystem::exists(m_SourcePath, ec))
+    return false;
+  std::filesystem::create_directories(m_BuildDir, ec);
+
+  // New compile flags (or a different script core): everything is rebuilt once.
+  const std::filesystem::path stampPath = m_BuildDir / "capy.flags";
+  const std::string signature = FlagsSignature();
+  const bool rebuildAll = !std::filesystem::exists(stampPath, ec) || ReadFile(stampPath) != signature;
+
+  std::vector<std::filesystem::path> sources;
+  for (const auto &entry : std::filesystem::recursive_directory_iterator(m_SourcePath, ec))
+    if (entry.is_regular_file() && entry.path().extension() == ".cpp" && !IsInBuildDir(entry.path()))
+      sources.push_back(entry.path());
+
+  bool compiledAny = false, ok = true;
+  for (const auto &src : sources)
+    ok = CompileScript(src, /*onlyIfOutOfDate*/ !rebuildAll, &compiledAny) && ok;
+  const int removed = CleanupOrphanBinaries();
+  if (compiledAny || removed)
+    GenerateCompileCommands();
+  if (!ok)
+    return std::filesystem::exists(m_BuildDir / "CapyRuntimeLib.so", ec); // errors reported: keep the last good library
+  if (rebuildAll)
+    WriteFile(stampPath, signature);
+
+  // Relink when something was rebuilt or removed, or the library is missing or older than an object.
+  const std::filesystem::path library = m_BuildDir / "CapyRuntimeLib.so";
+  bool relink = compiledAny || removed > 0 || !std::filesystem::exists(library, ec);
+  if (!relink) {
+    const auto libTime = std::filesystem::last_write_time(library, ec);
+    for (const auto &entry : std::filesystem::directory_iterator(m_BuildDir, ec))
+      if (entry.path().extension() == ".o" && std::filesystem::last_write_time(entry.path(), ec) > libTime) {
+        relink = true;
+        break;
+      }
+  }
+  if (relink && !sources.empty())
+    return LinkAll() || std::filesystem::exists(library, ec);
+  return std::filesystem::exists(library, ec);
+}
+
+// A script's .cpp, then its generated lifetime companion (from the matching header's script
+// classes). The companion is only rewritten when its content changes.
+bool JitCompiler::CompileScript(const std::filesystem::path &srcPath, bool onlyIfOutOfDate, bool *compiledAny) {
+  bool compiled = true;
+  if (!onlyIfOutOfDate || IsOutOfDate(srcPath, GetObjectPath(srcPath))) {
+    ReportProgress("Compiling " + srcPath.filename().string());
+    compiled = CompileSingleFile(srcPath, GetObjectPath(srcPath));
+    if (compiledAny)
+      *compiledAny = true;
+  }
+
+  std::filesystem::path headerPath = srcPath;
+  headerPath.replace_extension(".h");
+  const std::filesystem::path genPath = LifetimeSourcePath(srcPath);
+  const std::filesystem::path genObj = LifetimeObjectPath(srcPath);
+  std::error_code ec;
+  std::vector<ScriptClassDecl> classes;
+  if (std::filesystem::exists(headerPath, ec))
+    classes = FindScriptClasses(Blank(ReadFile(headerPath)));
+  if (classes.empty()) {
+    std::filesystem::remove(genPath, ec);
+    std::filesystem::remove(genObj, ec);
+    return compiled;
+  }
+
+  const std::string text = LifetimeSource(headerPath, classes);
+  std::filesystem::create_directories(genPath.parent_path(), ec);
+  if (!std::filesystem::exists(genPath, ec) || ReadFile(genPath) != text)
+    WriteFile(genPath, text);
+  // Rewritten above only when its content changed, so its dependency check holds.
+  if (onlyIfOutOfDate && !IsOutOfDate(genPath, genObj))
+    return compiled;
+  if (compiledAny)
+    *compiledAny = true;
+  return CompileSingleFile(genPath, genObj) && compiled;
+}
+
+// Every script is compiled with these. -fno-gnu-unique: GCC otherwise marks inline/template
+// statics STB_GNU_UNIQUE, which makes dlclose a no-op, so every hot reload would leave the old
+// library mapped for good.
+static const char *kCompileFlags = "-std=c++20 -fPIC -gdwarf-4 -fno-gnu-unique";
+
+// What the objects were built with: when it changes, they're all rebuilt.
+std::string JitCompiler::FlagsSignature() const {
+  return std::string("g++ ") + kCompileFlags + " -I" + m_ExternalIncludePath.string() + "\n";
+}
+
 bool JitCompiler::CompileSingleFile(const std::filesystem::path &srcPath, const std::filesystem::path &objPath) {
-  std::string cmd = "g++ -c \"" + srcPath.string() +
-                    "\" -o \""  + objPath.string() +
-                    "\" -std=c++20 -fPIC -gdwarf-4";
+  // -MMD -MF: the headers it includes, so the next open knows what it depends on.
+  std::string cmd = "g++ -c \"" + srcPath.string() + "\" -o \"" + objPath.string() + "\" " + kCompileFlags +
+                    " -MMD -MF \"" + objPath.string() + ".d\"";
 
   if (!m_ExternalBinaryPath.empty() && !m_ExternalIncludePath.empty())
     cmd += " -I\"" + m_ExternalIncludePath.string() + "\"";
 
-  int result = std::system(cmd.c_str());
+  int result = RunAndReport(cmd);
+  if (result == 0)
+    m_CompiledWriteTimes[srcPath] = ScriptWriteTime(srcPath);
+  else
+    m_CompiledWriteTimes.erase(srcPath);
   return (result == 0);
 }
 
-void JitCompiler::CleanupOrphanBinaries() {
+int JitCompiler::CleanupOrphanBinaries() {
+  int removed = 0;
   // Build a set of valid expected object paths based on current source files
   std::unordered_set<std::filesystem::path> valid_objects;
   for (auto const& entry : std::filesystem::recursive_directory_iterator(m_SourcePath)) {
     if (entry.is_regular_file()) {
       auto ext = entry.path().extension();
-      if (ext == ".cpp" || ext == ".cc" || ext == ".c") {
+      if ((ext == ".cpp" || ext == ".cc" || ext == ".c") && !IsInBuildDir(entry.path())) {
         valid_objects.insert(GetObjectPath(entry.path()));
+        valid_objects.insert(LifetimeObjectPath(entry.path()));
       }
     }
   }
 
-  // Scan build directory and remove any .o files not present in valid_objects
-  for (auto const& entry : std::filesystem::directory_iterator(m_SourcePath)) {
-    if (entry.is_regular_file() && entry.path().extension() == ".o") {
-      if (valid_objects.find(entry.path()) == valid_objects.end()) {
-        std::filesystem::remove(entry.path());
-      }
-    }
+  // Scan build directory and remove any .o files not present in valid_objects (it used to scan
+  // the source directory, so a script deleted while the editor was closed stayed linked in).
+  if (!std::filesystem::exists(m_BuildDir))
+    return 0;
+  std::vector<std::filesystem::path> orphans;
+  for (auto const& entry : std::filesystem::directory_iterator(m_BuildDir)) {
+    if (entry.is_regular_file() && entry.path().extension() == ".o" &&
+        valid_objects.find(entry.path()) == valid_objects.end())
+      orphans.push_back(entry.path());
   }
+  std::error_code ec;
+  for (const auto &orphan : orphans) {
+    std::filesystem::remove(orphan, ec);
+    std::filesystem::path dep = orphan;
+    dep += ".d";
+    std::filesystem::remove(dep, ec);
+    ++removed;
+  }
+  return removed;
 }
 
 void JitCompiler::GenerateCompileCommands() {
@@ -148,13 +676,13 @@ void JitCompiler::GenerateCompileCommands() {
   for (auto const& entry : std::filesystem::recursive_directory_iterator(m_SourcePath)) {
     if (entry.is_regular_file()) {
       auto ext = entry.path().extension();
-      if (ext == ".cpp" || ext == ".cc" || ext == ".c") {
+      if ((ext == ".cpp" || ext == ".cc" || ext == ".c") && !IsInBuildDir(entry.path())) {
         std::filesystem::path abs_src = std::filesystem::absolute(entry.path());
         std::filesystem::path abs_obj = GetObjectPath(abs_src);
 
         std::string command = "g++ -c " + abs_src.string() + 
           " -o " + abs_obj.string() + 
-          " -std=c++20 -fPIC -O2" +
+          " -std=c++20 -fPIC -O2 -fno-gnu-unique" +
           " -I" + std::filesystem::absolute(m_ExternalIncludePath).string();
 
         if (!first) {
@@ -190,20 +718,133 @@ bool JitCompiler::LinkAll() {
     return false;
   }
 
-  std::filesystem::path output_lib = m_BuildDir / "CapyRuntimeLib.so";
+  // Linked to a staging file first: the library only replaces the loaded one once it is known
+  // to load (see ReportUnresolvedSymbols).
+  ReportProgress("Linking scripts");
+  const std::filesystem::path output_lib = m_BuildDir / "CapyRuntimeLib.so";
+  const std::filesystem::path staged_lib = m_BuildDir / "CapyRuntimeLib.staged";
 
   // Link command: g++ -shared -o libscript_hotload.so [objects] [script_core]
-  std::string cmd = "g++ -shared -o \"" + output_lib.string() + "\" " + obj_list;
+  std::string cmd = "g++ -shared -o \"" + staged_lib.string() + "\" " + obj_list;
 
   if (!m_ExternalBinaryPath.empty() && !m_ExternalIncludePath.empty())
     cmd += " -Wl,-rpath," + std::filesystem::absolute(m_ExternalBinaryPath).string();
 
-  int result = std::system(cmd.c_str());
-  if (result == 0) {
-    return true;
-  } else {
+  std::error_code ec;
+  if (RunAndReport(cmd) != 0 || !ReportUnresolvedSymbols(staged_lib)) {
+    std::filesystem::remove(staged_lib, ec);
     return false;
   }
+  std::filesystem::rename(staged_lib, output_lib, ec);
+  return !ec;
+}
+
+std::string JitCompiler::Capture(const std::string &cmd) {
+  std::string output;
+  FILE *pipe = popen((cmd + " 2>/dev/null").c_str(), "r");
+  if (!pipe)
+    return output;
+  char buffer[4096];
+  while (size_t n = std::fread(buffer, 1, sizeof(buffer), pipe))
+    output.append(buffer, n);
+  pclose(pipe);
+  return output;
+}
+
+// A shared library may leave symbols undefined (the script core's are resolved when it is
+// loaded), so the linker accepts a script that calls something never defined, e.g. a
+// destructor declared in the header but not written. dlopen would then refuse the whole library.
+// This finds those symbols, reports each at the file and line that declares it, and returns
+// false if there were any.
+bool JitCompiler::ReportUnresolvedSymbols(const std::filesystem::path &library) {
+  // What the script core provides (cached until it is rebuilt).
+  std::error_code ec;
+  const auto coreTime = std::filesystem::last_write_time(m_ExternalBinaryPath, ec);
+  if (!m_ExternalBinaryPath.empty() && (ec || coreTime != m_CoreSymbolsTime)) {
+    m_CoreSymbols.clear();
+    std::istringstream defined(Capture("nm -D --defined-only \"" + m_ExternalBinaryPath.string() + "\""));
+    for (std::string line; std::getline(defined, line);) {
+      size_t name = line.find_last_of(' ');
+      if (name != std::string::npos)
+        m_CoreSymbols.insert(line.substr(name + 1));
+    }
+    m_CoreSymbolsTime = coreTime;
+  }
+
+  // Undefined in the library: system ones are versioned (name@GLIBC_...), weak ones optional.
+  std::vector<std::string> missing;
+  std::istringstream undefined(Capture("nm -D --undefined-only \"" + library.string() + "\""));
+  for (std::string line; std::getline(undefined, line);) {
+    std::istringstream fields(line);
+    std::string type, name;
+    fields >> type >> name;
+    if (type == "U" && !name.empty() && name.find('@') == std::string::npos && !m_CoreSymbols.contains(name))
+      missing.push_back(name);
+  }
+  if (missing.empty())
+    return true;
+
+  // Which script needs each one: a lifetime companion stands for the script's header.
+  std::unordered_map<std::filesystem::path, std::filesystem::path> objectToFile;
+  for (const auto &entry : std::filesystem::recursive_directory_iterator(m_SourcePath, ec)) {
+    if (!entry.is_regular_file() || entry.path().extension() != ".cpp" || IsInBuildDir(entry.path()))
+      continue;
+    objectToFile[GetObjectPath(entry.path())] = entry.path();
+    std::filesystem::path header = entry.path();
+    header.replace_extension(".h");
+    objectToFile[LifetimeObjectPath(entry.path())] = std::filesystem::exists(header) ? header : entry.path();
+  }
+
+  for (const std::string &symbol : missing) {
+    int status = 0;
+    char *demangled = abi::__cxa_demangle(symbol.c_str(), nullptr, nullptr, &status);
+    const std::string readable = status == 0 && demangled ? demangled : symbol;
+    std::free(demangled);
+
+    CompileDiagnostic diagnostic;
+    diagnostic.Level = CompileDiagnostic::Severity::Error;
+    diagnostic.Message = "undefined reference to " + readable;
+
+    // the function's own name, to find where it is declared: X::~X() -> ~X
+    std::string function = readable.substr(0, readable.find('('));
+    if (size_t scope = function.rfind("::"); scope != std::string::npos)
+      function = function.substr(scope + 2);
+    const bool special = function.rfind('~', 0) == 0 || readable.find(function + "::" + function + "(") != std::string::npos;
+    diagnostic.Message += special ? ": declared but never defined; define it or remove the declaration"
+                                  : ": declared but never defined";
+
+    for (const auto &[object, file] : objectToFile) {
+      if (!std::filesystem::exists(object, ec))
+        continue;
+      if (Capture("nm -u \"" + object.string() + "\"").find(symbol) == std::string::npos)
+        continue;
+      diagnostic.File = file;
+      // the declaring line: in the header (or the source itself)
+      std::filesystem::path header = file;
+      header.replace_extension(".h");
+      for (const std::filesystem::path &candidate : {header, file}) {
+        std::istringstream text(ReadFile(candidate));
+        int number = 0;
+        for (std::string line; std::getline(text, line);) {
+          ++number;
+          if (line.find(function + "(") != std::string::npos) {
+            diagnostic.File = candidate;
+            diagnostic.Line = number;
+            break;
+          }
+        }
+        if (diagnostic.Line)
+          break;
+      }
+      break;
+    }
+    ++m_LastErrorCount;
+    if (m_OnDiagnostic)
+      m_OnDiagnostic(diagnostic);
+    else
+      std::cerr << diagnostic.File.string() << ":" << diagnostic.Line << ": " << diagnostic.Message << "\n";
+  }
+  return false;
 }
 
 }

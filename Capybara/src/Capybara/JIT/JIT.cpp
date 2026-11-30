@@ -8,7 +8,7 @@ void Jit::Init(const std::filesystem::path &sourceDirectory) {
 }
 
 void Jit::Shutdown() {
-
+  m_FileWatcher.Stop();
 }
 
 bool Jit::Poll() {

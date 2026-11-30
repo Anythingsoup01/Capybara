@@ -22,8 +22,11 @@ public:
   static void Init();
   static void Shutdown();
 
-  static void LoadLibrary(const std::filesystem::path &libPath);
-  static void ReloadLibrary(const std::filesystem::path &libPath);
+  // Loads (compiling first if needed) the script library. Returns false, without throwing, when
+  // there is nothing to load (a project with no scripts yet) or it couldn't be built or loaded
+  // (reasons go to the diagnostic callback / stderr); no classes are loaded then.
+  static bool LoadLibrary(const std::filesystem::path &libPath);
+  static bool ReloadLibrary(const std::filesystem::path &libPath);
   static void UnloadLibrary();
 
   static void SetExternalLibrary(const std::filesystem::path &binPath, const std::filesystem::path &includePath) {
@@ -36,7 +39,14 @@ public:
 
   static void AddInternalCall(const std::string &name, void *funcPointer);
 
+  // Changes with every library load: anything kept from an earlier load (CapyObjects, method
+  // pointers, instances) is stale once this moves on.
+  static uint64_t GetGeneration() { return m_Generation; }
+
 private:
+  static void LoadExternalLibrary();
+  static void UnloadExternalLibrary();
+
   static void PostProcessInheritance(
       std::shared_ptr<CapyObject> targetObj, const ClassLayoutInfo &rawLayout,
       const std::unordered_map<std::string, std::shared_ptr<CapyObject>> &allLoadedClasses);
@@ -45,9 +55,11 @@ private:
   static inline std::filesystem::path m_ExternalBinaryPath;
   static inline std::filesystem::path m_TempExternalLibPath;
   static inline std::filesystem::path m_TempLibraryPath;
-  static inline void *m_ExternalLibraryHandle;
+  static inline void *m_ExternalLibraryHandle = nullptr;
+  static inline std::filesystem::file_time_type m_ExternalWriteTime{};
+  static inline uint64_t m_Generation = 0;
   static inline std::unordered_map<std::string, std::shared_ptr<CapyObject>> m_LoadedClasses;
-  static inline void *m_LibraryHandle;
+  static inline void *m_LibraryHandle = nullptr;
   static inline std::unordered_map<std::string, void *> m_InternalCallMap;
 };
 

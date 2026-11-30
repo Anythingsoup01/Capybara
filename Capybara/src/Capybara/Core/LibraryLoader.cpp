@@ -236,9 +236,25 @@ void LibraryLoader::CollectClassesRecursive(
       error = nullptr;
     }
 
+    // The standard library's namespaces hold only its own types (and specialisations of them,
+    // like std::formatter<MyType>, whose DWARF name has no "std::" for the name filter to see).
+    bool skipNamespace = false;
+    if (tag == DW_TAG_namespace) {
+      char *ns = nullptr;
+      if (dwarf_diename(current_die, &ns, &error) == DW_DLV_OK && ns) {
+        const std::string_view name(ns);
+        skipNamespace = name == "std" || name.rfind("__", 0) == 0;
+        dwarf_dealloc(m_Dbg, ns, DW_DLA_STRING);
+      }
+      if (error) {
+        dwarf_dealloc_error(m_Dbg, error);
+        error = nullptr;
+      }
+    }
+
     // Traverse children
-    if (tag == DW_TAG_compile_unit || tag == DW_TAG_namespace ||
-        tag == DW_TAG_class_type || tag == DW_TAG_structure_type) {
+    if (!skipNamespace && (tag == DW_TAG_compile_unit || tag == DW_TAG_namespace ||
+                           tag == DW_TAG_class_type || tag == DW_TAG_structure_type)) {
 
       Dwarf_Die child = nullptr;
       if (dwarf_child(current_die, &child, &error) == DW_DLV_OK && child) {
@@ -1015,7 +1031,10 @@ void LibraryLoader::LoadSymbolsIntoClasses() {
       if (m_Classes.find(classNameOrScope) != m_Classes.end()) { // Class exists
         auto &classInfo = m_Classes.at(classNameOrScope);
         if (classNameOrScope == methodName) { // Constructor
-          classInfo.ConstructorName = sym.Name;
+          // Only the default one: objects are created by calling it with just the memory, so a
+          // constructor taking arguments would read garbage for them.
+          if (paramPos != std::string::npos && name.compare(paramPos, 2, "()") == 0)
+            classInfo.ConstructorName = sym.Name;
           continue;
         }
 

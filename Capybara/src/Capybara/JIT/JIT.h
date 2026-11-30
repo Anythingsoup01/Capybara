@@ -27,6 +27,17 @@ public:
     m_Compiler.SetBuildDirectory(buildDir);
   }
 
+  // Compile/link errors and warnings, e.g. to show in an editor console.
+  static void SetDiagnosticCallback(DiagnosticCallback callback) {
+    m_Compiler.SetDiagnosticCallback(std::move(callback));
+  }
+  static int GetLastErrorCount() { return m_Compiler.GetLastErrorCount(); }
+  static void SetProgressCallback(ProgressCallback callback) { m_Compiler.SetProgressCallback(std::move(callback)); }
+  static void ReportProgress(const std::string &step) { m_Compiler.ReportProgress(step); }
+
+  static bool HasSourceFiles() { return m_Compiler.HasSourceFiles(); }
+  static bool CompileOutdated() { return m_Compiler.CompileOutdated(); }
+
   static bool ForceCompilation() {
     return m_Compiler.ForceCompilation();
   }
