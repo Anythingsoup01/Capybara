@@ -37,6 +37,9 @@ public:
 
   static bool HasSourceFiles() { return m_Compiler.HasSourceFiles(); }
   static bool CompileOutdated() { return m_Compiler.CompileOutdated(); }
+  static int CountOutdated(bool *willLink = nullptr) { return m_Compiler.CountOutdated(willLink); }
+  // The scripts' folder, without starting the file watcher (Init does both).
+  static void SetSourcePath(const std::filesystem::path &sourceDirectory) { m_Compiler.SetSourcePath(sourceDirectory); }
 
   static bool ForceCompilation() {
     return m_Compiler.ForceCompilation();

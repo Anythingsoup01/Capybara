@@ -520,6 +520,42 @@ bool JitCompiler::IsOutOfDate(const std::filesystem::path &srcPath, const std::f
   return false;
 }
 
+int JitCompiler::CountOutdated(bool *willLink) const {
+  if (willLink)
+    *willLink = false;
+  std::error_code ec;
+  if (m_SourcePath.empty() || !std::filesystem::exists(m_SourcePath, ec))
+    return 0;
+  const std::filesystem::path stampPath = m_BuildDir / "capy.flags";
+  const bool rebuildAll = !std::filesystem::exists(stampPath, ec) || ReadFile(stampPath) != FlagsSignature();
+  int count = 0, sources = 0;
+  for (const auto &entry : std::filesystem::recursive_directory_iterator(m_SourcePath, ec)) {
+    if (!entry.is_regular_file() || entry.path().extension() != ".cpp" || IsInBuildDir(entry.path()))
+      continue;
+    ++sources;
+    const std::filesystem::path src = entry.path();
+    // Mirrors the path helpers (they aren't const): <build>/<flat name>.o and its companion.
+    std::filesystem::path rel = std::filesystem::relative(src, m_SourcePath, ec);
+    std::string flat = rel.string();
+    for (char &c : flat)
+      if (c == '/' || c == '\\')
+        c = '_';
+    flat = flat.substr(0, flat.rfind('.'));
+    const std::filesystem::path obj = m_BuildDir / (flat + ".o");
+    const std::filesystem::path genObj = m_BuildDir / (flat + ".lifetime.o");
+    const std::filesystem::path gen = m_BuildDir / "gen" / (flat + ".lifetime.cpp");
+    std::filesystem::path header = src;
+    header.replace_extension(".h");
+    const bool companionStale = std::filesystem::exists(header, ec) &&
+                                (!std::filesystem::exists(gen, ec) || IsOutOfDate(gen, genObj));
+    if (rebuildAll || IsOutOfDate(src, obj) || companionStale)
+      ++count;
+  }
+  if (willLink)
+    *willLink = sources > 0 && (count > 0 || !std::filesystem::exists(m_BuildDir / "CapyRuntimeLib.so", ec));
+  return count;
+}
+
 bool JitCompiler::CompileOutdated() {
   BeginBatch();
   std::error_code ec;

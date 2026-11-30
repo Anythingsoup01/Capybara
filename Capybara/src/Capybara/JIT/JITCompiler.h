@@ -43,6 +43,9 @@ public:
   // includes (from g++'s dependency files), and relinks if anything changed. Everything is
   // rebuilt when the compile flags change. True if a library is there to load afterwards.
   bool CompileOutdated();
+  // What CompileOutdated would do, without doing it: how many scripts it would compile, and
+  // whether it would link. For progress bars that know the work up front.
+  int CountOutdated(bool *willLink = nullptr) const;
   bool HasSourceFiles() const; // any script source outside the build directory
 
   bool ProcessChanges(const std::vector<FileChangeEvent> &changes);
