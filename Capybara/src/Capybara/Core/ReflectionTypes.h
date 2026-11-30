@@ -371,7 +371,7 @@ struct CapyObject {
         if constexpr (!std::is_void_v<Ret>) {
           return Ret{};
         }
-        return;
+        return Ret{};
       }
 
       // 1. Prepare libffi argument types and values arrays
@@ -405,7 +405,7 @@ struct CapyObject {
         std::cerr << "Capybara Error: ffi_prep_cif failed!\n";
         if constexpr (!std::is_void_v<Ret>)
           return Ret{};
-        return;
+        return Ret{};
       }
 
       // 4. Allocate storage for the return value if non-void
