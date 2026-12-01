@@ -57,6 +57,9 @@ struct ClassLayoutInfo {
   std::vector<MemberInfo> Members;
   std::vector<SymbolInfo> MethodSymbols;
   MemberVisibility Visibility;
+  // What the script declared with public(class ...) / private(class ...) (Script/CapyAccess.h);
+  // Implicit when it wasn't marked.
+  MemberVisibility DeclaredAccess = MemberVisibility::Implicit;
 };
 
 // Reflection Structs
@@ -117,6 +120,9 @@ struct CapyObject {
   std::vector<FieldInfo> Fields;
   std::vector<MethodInfo> Methods;
   MemberVisibility Visibility;
+  // public(class ...) / private(class ...) in the script (Script/CapyAccess.h); Implicit when
+  // unmarked. Separate from Visibility, which the methods' visibility still comes from.
+  MemberVisibility DeclaredAccess = MemberVisibility::Implicit;
 
   // NOT TO BE USED EXTERNALLY!
   void *ConstructorPointer = nullptr;

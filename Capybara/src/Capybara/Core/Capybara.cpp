@@ -96,7 +96,7 @@ void Capybara::UnloadExternalLibrary() {
   m_TempExternalLibPath.clear();
 }
 
-bool Capybara::LoadLibrary(const std::filesystem::path &libPath) {
+bool Capybara::LoadLibrary(const std::filesystem::path &libPath, bool compile) {
   UnloadLibrary();
   try {
     LoadExternalLibrary();
@@ -112,7 +112,13 @@ bool Capybara::LoadLibrary(const std::filesystem::path &libPath) {
   // Scripts edited while the editor was closed (or a changed script core) are rebuilt here;
   // unchanged ones keep their objects. Compile errors go to the diagnostic callback, and the last
   // good library (if any) still loads.
-  if (!Jit::CompileOutdated() || !std::filesystem::exists(libPath))
+  if (compile) {
+    if (!Jit::CompileOutdated())
+      return false;
+  } else {
+    Jit::WaitForCompile(); // (one still running: its library is the one to load)
+  }
+  if (!std::filesystem::exists(libPath))
     return false;
 
   RemoveStaleCopies(libPath, {});
@@ -161,7 +167,7 @@ bool Capybara::LoadLibrary(const std::filesystem::path &libPath) {
 }
 
 bool Capybara::ReloadLibrary(const std::filesystem::path &libPath) {
-  return LoadLibrary(libPath);
+  return LoadLibrary(libPath, /*compile*/ false);
 }
 
 // Unloads the scripts (the script core stays loaded; see LoadExternalLibrary). Everything

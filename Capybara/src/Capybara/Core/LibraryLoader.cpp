@@ -66,6 +66,7 @@ LibraryLoader::LibraryLoader(const std::filesystem::path &libPath) {
 
   ParseAllElfSymbols();
   ParseAllDwarfClasses();
+  ParseAccessRecords();
 
   LoadSymbolsIntoClasses();
 }
@@ -176,6 +177,101 @@ bool LibraryLoader::IsUserDefined(const std::string_view &in) const {
     }
   }
   return true;
+}
+
+namespace {
+// "class Hero final : public Object" -> "Hero" (attributes and namespaces skipped).
+std::string ClassNameFromDeclaration(std::string_view decl) {
+  size_t i = 0;
+  auto skipSpace = [&] {
+    while (i < decl.size() && std::isspace((unsigned char)decl[i]))
+      ++i;
+  };
+  auto word = [&] {
+    const size_t s = i;
+    while (i < decl.size() && (std::isalnum((unsigned char)decl[i]) || decl[i] == '_' || decl[i] == ':'))
+      ++i;
+    return std::string(decl.substr(s, i - s));
+  };
+  skipSpace();
+  const std::string keyword = word();
+  if (keyword != "class" && keyword != "struct")
+    return {};
+  while (true) { // [[attributes]], __attribute__((...)), alignas(...)
+    skipSpace();
+    if (decl.substr(i, 2) == "[[") {
+      const size_t e = decl.find("]]", i);
+      i = e == std::string_view::npos ? decl.size() : e + 2;
+      continue;
+    }
+    if (decl.substr(i, 13) == "__attribute__" || decl.substr(i, 7) == "alignas") {
+      int depth = 0;
+      for (; i < decl.size(); ++i) {
+        if (decl[i] == '(')
+          ++depth;
+        else if (decl[i] == ')' && --depth == 0) {
+          ++i;
+          break;
+        }
+      }
+      continue;
+    }
+    break;
+  }
+  std::string name = word();
+  while (!name.empty() && name.back() == ':')
+    name.pop_back(); // "Hero:" when written "Hero: public Object"
+  if (const size_t colons = name.rfind("::"); colons != std::string::npos)
+    name = name.substr(colons + 2);
+  return name;
+}
+} // namespace
+
+void LibraryLoader::ParseAccessRecords() {
+  if (!m_Elf)
+    return;
+  size_t sectionNames = 0;
+  if (elf_getshdrstrndx(m_Elf, &sectionNames) != 0)
+    return;
+  Elf_Scn *scn = nullptr;
+  while ((scn = elf_nextscn(m_Elf, scn)) != nullptr) {
+    GElf_Shdr shdr;
+    if (gelf_getshdr(scn, &shdr) != &shdr)
+      continue;
+    const char *name = elf_strptr(m_Elf, sectionNames, shdr.sh_name);
+    if (!name || std::string_view(name) != "capy_access")
+      continue;
+    Elf_Data *data = elf_getdata(scn, nullptr);
+    if (!data || !data->d_buf)
+      continue;
+    // NUL-terminated "capy:<access>|<declaration>" records, with zero padding between them
+    // (the compiler aligns each one).
+    const char *bytes = static_cast<const char *>(data->d_buf);
+    for (size_t at = 0; at < data->d_size;) {
+      const size_t length = strnlen(bytes + at, data->d_size - at);
+      const std::string_view record(bytes + at, length);
+      at += length + 1;
+      if (!record.starts_with("capy:"))
+        continue;
+      const size_t bar = record.find('|');
+      if (bar == std::string_view::npos)
+        continue;
+      const std::string_view access = record.substr(5, bar - 5);
+      const std::string className = ClassNameFromDeclaration(record.substr(bar + 1));
+      if (className.empty())
+        continue;
+      const MemberVisibility declared = access == "public"    ? MemberVisibility::Public
+                                        : access == "private" ? MemberVisibility::Private
+                                                              : MemberVisibility::Protected;
+      for (auto &[key, info] : m_Classes) {
+        std::string_view shortName = info.ClassName;
+        if (const size_t colons = shortName.rfind("::"); colons != std::string_view::npos)
+          shortName = shortName.substr(colons + 2);
+        if (key == className || shortName == className)
+          info.DeclaredAccess = declared;
+      }
+    }
+  }
 }
 
 void LibraryLoader::ParseAllDwarfClasses() {

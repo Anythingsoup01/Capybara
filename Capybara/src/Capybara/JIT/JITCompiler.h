@@ -49,6 +49,10 @@ public:
   bool HasSourceFiles() const; // any script source outside the build directory
 
   bool ProcessChanges(const std::vector<FileChangeEvent> &changes);
+  // Whether ProcessChanges would act on this change (a script source, not a generated file).
+  bool IsScriptChange(const FileChangeEvent &change) const {
+    return change.Path.extension() == ".cpp" && !IsInBuildDir(change.Path);
+  }
 
   // Called for every error and warning from compiling and linking scripts (notes are skipped).
   // Each compile/link batch reports a message once, even if several sources share a header.

@@ -25,7 +25,10 @@ public:
   // Loads (compiling first if needed) the script library. Returns false, without throwing, when
   // there is nothing to load (a project with no scripts yet) or it couldn't be built or loaded
   // (reasons go to the diagnostic callback / stderr); no classes are loaded then.
-  static bool LoadLibrary(const std::filesystem::path &libPath);
+  // `compile` false: load what's built as it is (it was just compiled, e.g. off the main thread
+  // with Jit::PollAsync / StartCompileOutdated).
+  static bool LoadLibrary(const std::filesystem::path &libPath, bool compile = true);
+  // Loads the library as built (no compile: the hot-reload compile has just made it).
   static bool ReloadLibrary(const std::filesystem::path &libPath);
   static void UnloadLibrary();
 

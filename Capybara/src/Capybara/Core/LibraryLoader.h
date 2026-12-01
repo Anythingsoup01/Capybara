@@ -39,6 +39,8 @@ private:
 
   // Internal Elf helpers
   void ParseAllElfSymbols();
+  // public(class ...) / private(class ...) records (Script/CapyAccess.h) -> DeclaredAccess.
+  void ParseAccessRecords();
 
   bool IsUserDefined(const std::string_view &in) const;
 private:
