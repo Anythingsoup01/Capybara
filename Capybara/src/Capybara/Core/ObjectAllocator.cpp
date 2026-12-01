@@ -15,7 +15,6 @@ ObjectAllocator::CreateCapyObject(void *dlHandle,
   obj->TotalSize = layout.TotalSize;
   obj->BaseClasses = layout.BaseClasses;
   obj->Visibility = layout.Visibility;
-  obj->DeclaredAccess = layout.DeclaredAccess;
 
   // Copy Fields
   for (const auto &field : layout.Members) {
