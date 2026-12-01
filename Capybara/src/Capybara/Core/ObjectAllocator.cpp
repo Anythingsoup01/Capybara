@@ -30,6 +30,19 @@ ObjectAllocator::CreateCapyObject(void *dlHandle,
     obj->Fields.push_back(info);
   }
 
+  // Its Required(...) list (generated beside its lifetime functions).
+  if (auto required = (const char *(*)())dlsym(dlHandle, ("CapyLifetime_Required_" + layout.ClassName).c_str())) {
+    std::string list = required() ? required() : "";
+    for (size_t start = 0; start < list.size();) {
+      size_t end = list.find(';', start);
+      if (end == std::string::npos)
+        end = list.size();
+      if (end > start)
+        obj->Required.push_back(list.substr(start, end - start));
+      start = end + 1;
+    }
+  }
+
   // Initialize Methods
   for (const auto &method : layout.MethodSymbols) {
     MethodInfo info;

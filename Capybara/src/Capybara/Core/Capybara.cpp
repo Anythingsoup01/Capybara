@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "Capybara.h"
 #include "LibraryLoader.h"
 #include "ObjectAllocator.h"
@@ -205,6 +206,11 @@ void Capybara::PostProcessInheritance(
     auto baseIt = allLoadedClasses.find(baseInfo.ClassName);
     if (baseIt != allLoadedClasses.end() && baseIt->second) {
       const auto& baseMethods = baseIt->second->Methods;
+      // What the base requires, the class does too.
+      if (baseIt->second != targetObj)
+        for (const std::string &name : baseIt->second->Required)
+          if (std::find(targetObj->Required.begin(), targetObj->Required.end(), name) == targetObj->Required.end())
+            targetObj->Required.push_back(name);
 
       for (const auto& baseMethod : baseMethods) {
         // Check if the derived class overrides this method

@@ -117,6 +117,9 @@ struct CapyObject {
   std::vector<FieldInfo> Fields;
   std::vector<MethodInfo> Methods;
   MemberVisibility Visibility;
+  // The types the class's Required(...) statements name (its base classes' too): what an
+  // object with it must also have. The host decides what the names mean.
+  std::vector<std::string> Required;
 
   // NOT TO BE USED EXTERNALLY!
   void *ConstructorPointer = nullptr;
