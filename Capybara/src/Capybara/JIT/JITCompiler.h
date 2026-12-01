@@ -3,6 +3,7 @@
 #include "FileWatcher.h"
 
 #include <functional>
+#include <mutex>
 
 namespace Capybara {
 
@@ -29,6 +30,10 @@ public:
     m_ExternalBinaryPath = binaryPath;
     m_ExternalIncludePath = includePath;
   }
+
+  // More header directories scripts may include from (beyond the external library's), e.g. an
+  // engine's libraries that scripts implement interfaces of.
+  void SetExtraIncludeDirectories(const std::vector<std::filesystem::path> &directories) { m_ExtraIncludePaths = directories; }
 
   void SetBuildDirectory(const std::filesystem::path &buildDir) {
     m_BuildDir = buildDir;
@@ -59,9 +64,13 @@ public:
   void SetDiagnosticCallback(DiagnosticCallback callback) { m_OnDiagnostic = std::move(callback); }
   void SetProgressCallback(ProgressCallback callback) { m_OnProgress = std::move(callback); }
   void ReportProgress(const std::string &step) const {
+    std::scoped_lock lock(m_ReportMutex); // (compiles report from several threads)
     if (m_OnProgress)
       m_OnProgress(step);
   }
+
+  // How many sources compile at once (0: one per hardware thread). They all link afterwards.
+  void SetCompileJobs(unsigned jobs) { m_CompileJobs = jobs; }
 
   // How many errors the last batch (ForceCompilation / ProcessChanges) had.
   int GetLastErrorCount() const { return m_LastErrorCount; }
@@ -70,9 +79,22 @@ private:
   std::filesystem::path GetObjectPath(const std::filesystem::path &srcPath);
 
   bool CompileSingleFile(const std::filesystem::path &srcPath, const std::filesystem::path &objPath);
-  // The .cpp + its lifetime companion. `onlyIfOutOfDate` skips whichever is up to date;
-  // `compiledAny` (if given) is set when something was compiled.
+
+  // A compile to run: a script's .cpp, or its generated lifetime companion.
+  struct CompileJob {
+    std::filesystem::path Source, Object;
+    bool Script = true; // (a script's own .cpp: reported as a progress step)
+  };
+  // What a script needs compiled: its .cpp and its lifetime companion (written here, when its
+  // content changed). `onlyIfOutOfDate` skips whichever is up to date. Runs on one thread.
+  void PlanScript(const std::filesystem::path &srcPath, bool onlyIfOutOfDate, std::vector<CompileJob> &jobs);
+  // The jobs, several at once (SetCompileJobs). True if every one compiled.
+  bool RunCompileJobs(const std::vector<CompileJob> &jobs);
+  // A script compiled now (plan + run): its .cpp + its lifetime companion. `compiledAny` (if
+  // given) is set when something was compiled.
   bool CompileScript(const std::filesystem::path &srcPath, bool onlyIfOutOfDate = false, bool *compiledAny = nullptr);
+  // Several scripts: planned one by one, compiled in parallel. True if all compiled.
+  bool CompileScripts(const std::vector<std::filesystem::path> &sources, bool onlyIfOutOfDate, bool *compiledAny = nullptr);
   bool IsOutOfDate(const std::filesystem::path &srcPath, const std::filesystem::path &objPath) const;
   std::string FlagsSignature() const;
 
@@ -95,6 +117,8 @@ private:
 private:
   std::filesystem::path m_ExternalBinaryPath = "";
   std::filesystem::path m_ExternalIncludePath = "";
+  std::vector<std::filesystem::path> m_ExtraIncludePaths;
+  std::string ExtraIncludeFlags(bool quoted = true) const; // " -I\"dir\"" for each extra directory
   std::filesystem::path m_BuildDir = "";
   std::filesystem::path m_SourcePath = "";
   // When each script (source + header) was last compiled successfully, to skip rebuilds
@@ -105,6 +129,9 @@ private:
   ProgressCallback m_OnProgress;
   std::unordered_set<std::string> m_ReportedThisBatch;
   int m_LastErrorCount = 0;
+  // Guards what parallel compiles share: the reports above, the callbacks, m_CompiledWriteTimes.
+  mutable std::mutex m_ReportMutex;
+  unsigned m_CompileJobs = 0;
 
   // Symbols the script core defines, for ReportUnresolvedSymbols (refreshed when it's rebuilt).
   std::unordered_set<std::string> m_CoreSymbols;

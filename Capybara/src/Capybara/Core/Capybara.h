@@ -36,6 +36,10 @@ public:
     m_ExternalBinaryPath = binPath;
     Jit::SetExternalLibrary(binPath, includePath);
   }
+  // Header directories scripts may include from besides the external library's.
+  static void SetExtraIncludeDirectories(const std::vector<std::filesystem::path> &directories) {
+    Jit::SetExtraIncludeDirectories(directories);
+  }
   
   static std::shared_ptr<CapyObject> GetClass(const std::string &className);
   static std::unordered_map<std::string, std::shared_ptr<CapyObject>> &GetClasses() { return m_LoadedClasses; }

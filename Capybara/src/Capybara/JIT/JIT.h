@@ -47,6 +47,11 @@ public:
     m_Compiler.SetExternalLibrary(binaryPath, includePath);
   }
 
+  static void SetExtraIncludeDirectories(const std::vector<std::filesystem::path> &directories) {
+    WaitForCompile();
+    m_Compiler.SetExtraIncludeDirectories(directories);
+  }
+
   static void SetBuildDirectory(const std::filesystem::path &buildDir) {
     WaitForCompile();
     m_Compiler.SetBuildDirectory(buildDir);

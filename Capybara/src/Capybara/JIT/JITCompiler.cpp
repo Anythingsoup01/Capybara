@@ -5,6 +5,8 @@
 #include <sys/wait.h>
 #include <cxxabi.h>
 #include "JITCompiler.h"
+#include <thread>
+#include <atomic>
 
 namespace Capybara {
 
@@ -310,6 +312,8 @@ int JitCompiler::RunAndReport(const std::string &cmd) {
   const int status = pclose(pipe);
   const int exitCode = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 
+  // (other compiles report at the same time: one at a time, so each message is reported once)
+  std::scoped_lock lock(m_ReportMutex);
   std::istringstream lines(output);
   for (std::string line; std::getline(lines, line);) {
     CompileDiagnostic diagnostic;
@@ -367,9 +371,9 @@ bool JitCompiler::ForceCompilation() {
   if (sourceFiles.empty())
     return false; // nothing to build (a project without scripts yet)
 
-  for (const auto& src : sourceFiles) {
-    CompileScript(src);
-  }
+  // Every source at once (in parallel), then one link.
+  std::vector<std::filesystem::path> sources(sourceFiles.begin(), sourceFiles.end());
+  CompileScripts(sources, /*onlyIfOutOfDate*/ false);
 
   if (!LinkAll())
     return false;
@@ -383,6 +387,7 @@ bool JitCompiler::ProcessChanges(const std::vector<FileChangeEvent> &changes) {
 
   bool needRelink = false;
   bool sourceTopologyChanged = true;
+  std::vector<std::filesystem::path> changed;
 
   for (const auto &change : changes) {
     // Generated companions live in the build directory: never treated as scripts.
@@ -410,11 +415,12 @@ bool JitCompiler::ProcessChanges(const std::vector<FileChangeEvent> &changes) {
           continue; // nothing changed since it was last compiled
       }
 
-      if (CompileScript(change.Path)) {
-        needRelink = true;
-      }
+      changed.push_back(change.Path);
     }
   }
+  // The changed scripts compiled together (in parallel), then one link.
+  if (!changed.empty() && CompileScripts(changed, /*onlyIfOutOfDate*/ false))
+    needRelink = true;
 
   CleanupOrphanBinaries();
 
@@ -573,9 +579,9 @@ bool JitCompiler::CompileOutdated() {
     if (entry.is_regular_file() && entry.path().extension() == ".cpp" && !IsInBuildDir(entry.path()))
       sources.push_back(entry.path());
 
-  bool compiledAny = false, ok = true;
-  for (const auto &src : sources)
-    ok = CompileScript(src, /*onlyIfOutOfDate*/ !rebuildAll, &compiledAny) && ok;
+  // Planned one by one, compiled in parallel, linked once below.
+  bool compiledAny = false;
+  const bool ok = CompileScripts(sources, /*onlyIfOutOfDate*/ !rebuildAll, &compiledAny);
   const int removed = CleanupOrphanBinaries();
   if (compiledAny || removed)
     GenerateCompileCommands();
@@ -602,14 +608,9 @@ bool JitCompiler::CompileOutdated() {
 
 // A script's .cpp, then its generated lifetime companion (from the matching header's script
 // classes). The companion is only rewritten when its content changes.
-bool JitCompiler::CompileScript(const std::filesystem::path &srcPath, bool onlyIfOutOfDate, bool *compiledAny) {
-  bool compiled = true;
-  if (!onlyIfOutOfDate || IsOutOfDate(srcPath, GetObjectPath(srcPath))) {
-    ReportProgress("Compiling " + srcPath.filename().string());
-    compiled = CompileSingleFile(srcPath, GetObjectPath(srcPath));
-    if (compiledAny)
-      *compiledAny = true;
-  }
+void JitCompiler::PlanScript(const std::filesystem::path &srcPath, bool onlyIfOutOfDate, std::vector<CompileJob> &jobs) {
+  if (!onlyIfOutOfDate || IsOutOfDate(srcPath, GetObjectPath(srcPath)))
+    jobs.push_back({srcPath, GetObjectPath(srcPath), true});
 
   std::filesystem::path headerPath = srcPath;
   headerPath.replace_extension(".h");
@@ -622,7 +623,7 @@ bool JitCompiler::CompileScript(const std::filesystem::path &srcPath, bool onlyI
   if (classes.empty()) {
     std::filesystem::remove(genPath, ec);
     std::filesystem::remove(genObj, ec);
-    return compiled;
+    return;
   }
 
   const std::string text = LifetimeSource(headerPath, classes);
@@ -630,11 +631,52 @@ bool JitCompiler::CompileScript(const std::filesystem::path &srcPath, bool onlyI
   if (!std::filesystem::exists(genPath, ec) || ReadFile(genPath) != text)
     WriteFile(genPath, text);
   // Rewritten above only when its content changed, so its dependency check holds.
-  if (onlyIfOutOfDate && !IsOutOfDate(genPath, genObj))
-    return compiled;
-  if (compiledAny)
+  if (!onlyIfOutOfDate || IsOutOfDate(genPath, genObj))
+    jobs.push_back({genPath, genObj, false});
+}
+
+bool JitCompiler::RunCompileJobs(const std::vector<CompileJob> &jobs) {
+  if (jobs.empty())
+    return true;
+  const unsigned hardware = std::max(1u, std::thread::hardware_concurrency());
+  const unsigned workers = std::min<unsigned>(m_CompileJobs ? m_CompileJobs : hardware, (unsigned)jobs.size());
+  std::atomic<size_t> next{0};
+  std::atomic<bool> ok{true};
+  // Each worker takes the next job until none are left (g++ runs in its own process each).
+  auto work = [&] {
+    for (size_t i = next++; i < jobs.size(); i = next++) {
+      const CompileJob &job = jobs[i];
+      if (job.Script)
+        ReportProgress("Compiling " + job.Source.filename().string());
+      if (!CompileSingleFile(job.Source, job.Object))
+        ok = false;
+    }
+  };
+  if (workers <= 1) {
+    work();
+    return ok;
+  }
+  std::vector<std::thread> threads;
+  threads.reserve(workers - 1);
+  for (unsigned t = 1; t < workers; ++t)
+    threads.emplace_back(work);
+  work(); // (this thread takes jobs too)
+  for (std::thread &thread : threads)
+    thread.join();
+  return ok;
+}
+
+bool JitCompiler::CompileScripts(const std::vector<std::filesystem::path> &sources, bool onlyIfOutOfDate, bool *compiledAny) {
+  std::vector<CompileJob> jobs;
+  for (const auto &src : sources)
+    PlanScript(src, onlyIfOutOfDate, jobs);
+  if (compiledAny && !jobs.empty())
     *compiledAny = true;
-  return CompileSingleFile(genPath, genObj) && compiled;
+  return RunCompileJobs(jobs);
+}
+
+bool JitCompiler::CompileScript(const std::filesystem::path &srcPath, bool onlyIfOutOfDate, bool *compiledAny) {
+  return CompileScripts({srcPath}, onlyIfOutOfDate, compiledAny);
 }
 
 // Every script is compiled with these. -fno-gnu-unique: GCC otherwise marks inline/template
@@ -642,9 +684,16 @@ bool JitCompiler::CompileScript(const std::filesystem::path &srcPath, bool onlyI
 // library mapped for good.
 static const char *kCompileFlags = "-std=c++20 -fPIC -gdwarf-4 -fno-gnu-unique";
 
+std::string JitCompiler::ExtraIncludeFlags(bool quoted) const {
+  std::string flags;
+  for (const auto &dir : m_ExtraIncludePaths)
+    flags += quoted ? " -I\"" + std::filesystem::absolute(dir).string() + "\"" : " -I" + std::filesystem::absolute(dir).string();
+  return flags;
+}
+
 // What the objects were built with: when it changes, they're all rebuilt.
 std::string JitCompiler::FlagsSignature() const {
-  return std::string("g++ ") + kCompileFlags + " -I" + m_ExternalIncludePath.string() + "\n";
+  return std::string("g++ ") + kCompileFlags + " -I" + m_ExternalIncludePath.string() + ExtraIncludeFlags() + "\n";
 }
 
 bool JitCompiler::CompileSingleFile(const std::filesystem::path &srcPath, const std::filesystem::path &objPath) {
@@ -654,10 +703,13 @@ bool JitCompiler::CompileSingleFile(const std::filesystem::path &srcPath, const 
 
   if (!m_ExternalBinaryPath.empty() && !m_ExternalIncludePath.empty())
     cmd += " -I\"" + m_ExternalIncludePath.string() + "\"";
+  cmd += ExtraIncludeFlags();
 
   int result = RunAndReport(cmd);
+  const auto written = ScriptWriteTime(srcPath);
+  std::scoped_lock lock(m_ReportMutex);
   if (result == 0)
-    m_CompiledWriteTimes[srcPath] = ScriptWriteTime(srcPath);
+    m_CompiledWriteTimes[srcPath] = written;
   else
     m_CompiledWriteTimes.erase(srcPath);
   return (result == 0);
@@ -719,7 +771,7 @@ void JitCompiler::GenerateCompileCommands() {
         std::string command = "g++ -c " + abs_src.string() + 
           " -o " + abs_obj.string() + 
           " -std=c++20 -fPIC -O2 -fno-gnu-unique" +
-          " -I" + std::filesystem::absolute(m_ExternalIncludePath).string();
+          " -I" + std::filesystem::absolute(m_ExternalIncludePath).string() + ExtraIncludeFlags(/*quoted*/ false); // (inside JSON)
 
         if (!first) {
           json_file << ",\n";
