@@ -31,8 +31,15 @@ void RemoveStaleCopies(const std::filesystem::path &original, const std::filesys
 
 std::filesystem::path UniqueCopy(const std::filesystem::path &original) {
   const auto stamp = std::chrono::high_resolution_clock::now().time_since_epoch().count();
-  std::filesystem::path copy = original.parent_path() / ("temp_" + std::to_string(stamp) + "_" + original.filename().string());
-  std::filesystem::copy_file(original, copy, std::filesystem::copy_options::overwrite_existing);
+  const std::string name = "temp_" + std::to_string(stamp) + "_" + original.filename().string();
+  std::filesystem::path copy = original.parent_path() / name;
+  std::error_code ec;
+  std::filesystem::copy_file(original, copy, std::filesystem::copy_options::overwrite_existing, ec);
+  if (ec) {
+    // Beside it isn't writable (a game installed read-only): the system's temporary directory.
+    copy = std::filesystem::temp_directory_path() / name;
+    std::filesystem::copy_file(original, copy, std::filesystem::copy_options::overwrite_existing);
+  }
   return copy;
 }
 
@@ -119,6 +126,21 @@ bool Capybara::LoadLibrary(const std::filesystem::path &libPath, bool compile) {
   } else {
     Jit::WaitForCompile(); // (one still running: its library is the one to load)
   }
+  return LoadBuilt(libPath);
+}
+
+bool Capybara::LoadPrebuilt(const std::filesystem::path &libPath) {
+  UnloadLibrary();
+  try {
+    LoadExternalLibrary();
+  } catch (const std::exception &e) {
+    std::cerr << "Capybara: couldn't load the script core: " << e.what() << "\n";
+    return false;
+  }
+  return LoadBuilt(libPath);
+}
+
+bool Capybara::LoadBuilt(const std::filesystem::path &libPath) {
   if (!std::filesystem::exists(libPath))
     return false;
 

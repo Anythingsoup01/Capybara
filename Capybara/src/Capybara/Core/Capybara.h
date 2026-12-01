@@ -28,6 +28,9 @@ public:
   // `compile` false: load what's built as it is (it was just compiled, e.g. off the main thread
   // with Jit::PollAsync / StartCompileOutdated).
   static bool LoadLibrary(const std::filesystem::path &libPath, bool compile = true);
+  // A library built ahead of time (a shipped game): loaded as it is, with no sources, compiler
+  // or file watcher. The script core (SetExternalLibrary) is loaded first, as for LoadLibrary.
+  static bool LoadPrebuilt(const std::filesystem::path &libPath);
   // Loads the library as built (no compile: the hot-reload compile has just made it).
   static bool ReloadLibrary(const std::filesystem::path &libPath);
   static void UnloadLibrary();
@@ -51,6 +54,7 @@ public:
   static uint64_t GetGeneration() { return m_Generation; }
 
 private:
+  static bool LoadBuilt(const std::filesystem::path &libPath); // (the load itself, once it's built)
   static void LoadExternalLibrary();
   static void UnloadExternalLibrary();
 
