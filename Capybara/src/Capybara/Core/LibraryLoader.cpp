@@ -999,6 +999,11 @@ bool LibraryLoader::GetTypeByteSize(Dwarf_Die die, Dwarf_Bool is_info,
 
 void LibraryLoader::LoadSymbolsIntoClasses() {
   for (auto &[name, sym] : m_Symbols) {
+    // Something local to a function (a lambda, a local class or static: "_ZZ...", demangled
+    // "Class::Method(args)::{lambda()#1}::operator()") is no member of the class: taken for one, it
+    // would shadow the real method with one that has no address.
+    if (sym.Name.rfind("_ZZ", 0) == 0 || name.find(")::") != std::string::npos)
+      continue;
     // 1. Strip the parameter list (everything from '(' onwards)
     size_t paramPos = name.find('(');
     std::string scopeAndMethod =
