@@ -378,10 +378,11 @@ ClassLayoutInfo LibraryLoader::ParseClassDie(Dwarf_Die class_die) const {
         } else if (child_tag == DW_TAG_inheritance) {
           BaseClassInfo baseInfo{};
 
-          // 1. Resolve base class type reference (DW_AT_type)
+          // 1. Resolve base class type reference (DW_AT_type), from this inheritance entry (not
+          // the class's first child: a nested type can come before the base)
           Dwarf_Off base_type_offset = 0;
           Dwarf_Bool is_info = 1;
-          if (dwarf_dietype_offset(child, &base_type_offset, &is_info,
+          if (dwarf_dietype_offset(current, &base_type_offset, &is_info,
                                    &error) == DW_DLV_OK) {
             Dwarf_Die base_type_die =
                 FindDieByOffset(base_type_offset, is_info);
@@ -399,7 +400,7 @@ ClassLayoutInfo LibraryLoader::ParseClassDie(Dwarf_Die class_die) const {
 
           // 2. Extract base class memory offset (DW_AT_data_member_location)
           Dwarf_Attribute loc_attr = nullptr;
-          if (dwarf_attr(child, DW_AT_data_member_location, &loc_attr,
+          if (dwarf_attr(current, DW_AT_data_member_location, &loc_attr,
                          &error) == DW_DLV_OK) {
             Dwarf_Unsigned uval = 0;
             if (dwarf_formudata(loc_attr, &uval, &error) == DW_DLV_OK) {
