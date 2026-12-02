@@ -6,6 +6,24 @@
 #include <sys/wait.h>
 #include <cxxabi.h>
 #include "JITCompiler.h"
+
+// A folder's entries, as far as they can be read: one deleted or renamed mid-scan (a package being
+// removed, a folder moved) is skipped instead of throwing out of the compile.
+static std::vector<std::filesystem::directory_entry> ListEntries(const std::filesystem::path &dir, bool recursive) {
+  std::vector<std::filesystem::directory_entry> out;
+  std::error_code ec;
+  const auto options = std::filesystem::directory_options::skip_permission_denied;
+  if (recursive) {
+    for (auto it = std::filesystem::recursive_directory_iterator(dir, options, ec);
+         !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec))
+      out.push_back(*it);
+  } else {
+    for (auto it = std::filesystem::directory_iterator(dir, options, ec); !ec && it != std::filesystem::directory_iterator();
+         it.increment(ec))
+      out.push_back(*it);
+  }
+  return out;
+}
 #include <cstring>
 #include <thread>
 #include <atomic>
@@ -460,7 +478,7 @@ bool JitCompiler::ForceCompilation() {
   }
 
   // 1. Recursively scan all subdirectories for .cpp files (not the build directory's own)
-  for (const auto& entry : std::filesystem::recursive_directory_iterator(m_SourcePath)) {
+  for (const auto &entry : ListEntries(m_SourcePath, true)) {
     if (entry.is_regular_file() && entry.path().extension() == ".cpp" && !IsInBuildDir(entry.path())) {
       sourceFiles.push_back(entry.path().string());
     }
@@ -633,7 +651,7 @@ int JitCompiler::CountOutdated(bool *willLink) const {
   const std::filesystem::path stampPath = m_BuildDir / "capy.flags";
   const bool rebuildAll = !std::filesystem::exists(stampPath, ec) || ReadFile(stampPath) != FlagsSignature();
   int count = 0, sources = 0;
-  for (const auto &entry : std::filesystem::recursive_directory_iterator(m_SourcePath, ec)) {
+  for (const auto &entry : ListEntries(m_SourcePath, true)) {
     if (!entry.is_regular_file() || entry.path().extension() != ".cpp" || IsInBuildDir(entry.path()))
       continue;
     ++sources;
@@ -673,7 +691,7 @@ bool JitCompiler::CompileOutdated() {
   const bool rebuildAll = !std::filesystem::exists(stampPath, ec) || ReadFile(stampPath) != signature;
 
   std::vector<std::filesystem::path> sources;
-  for (const auto &entry : std::filesystem::recursive_directory_iterator(m_SourcePath, ec))
+  for (const auto &entry : ListEntries(m_SourcePath, true))
     if (entry.is_regular_file() && entry.path().extension() == ".cpp" && !IsInBuildDir(entry.path()))
       sources.push_back(entry.path());
 
@@ -693,7 +711,7 @@ bool JitCompiler::CompileOutdated() {
   bool relink = compiledAny || removed > 0 || !std::filesystem::exists(library, ec);
   if (!relink) {
     const auto libTime = std::filesystem::last_write_time(library, ec);
-    for (const auto &entry : std::filesystem::directory_iterator(m_BuildDir, ec))
+    for (const auto &entry : ListEntries(m_BuildDir, false))
       if (entry.path().extension() == ".o" && std::filesystem::last_write_time(entry.path(), ec) > libTime) {
         relink = true;
         break;
@@ -834,7 +852,7 @@ int JitCompiler::CleanupOrphanBinaries() {
   int removed = 0;
   // Build a set of valid expected object paths based on current source files
   std::unordered_set<std::filesystem::path> valid_objects;
-  for (auto const& entry : std::filesystem::recursive_directory_iterator(m_SourcePath)) {
+  for (const auto &entry : ListEntries(m_SourcePath, true)) {
     if (entry.is_regular_file()) {
       auto ext = entry.path().extension();
       if ((ext == ".cpp" || ext == ".cc" || ext == ".c") && !IsInBuildDir(entry.path())) {
@@ -849,7 +867,7 @@ int JitCompiler::CleanupOrphanBinaries() {
   if (!std::filesystem::exists(m_BuildDir))
     return 0;
   std::vector<std::filesystem::path> orphans;
-  for (auto const& entry : std::filesystem::directory_iterator(m_BuildDir)) {
+  for (const auto &entry : ListEntries(m_BuildDir, false)) {
     if (entry.is_regular_file() && entry.path().extension() == ".o" &&
         valid_objects.find(entry.path()) == valid_objects.end())
       orphans.push_back(entry.path());
@@ -876,7 +894,7 @@ void JitCompiler::GenerateCompileCommands() {
   json_file << "[\n";
   bool first = true;
 
-  for (auto const& entry : std::filesystem::recursive_directory_iterator(m_SourcePath)) {
+  for (const auto &entry : ListEntries(m_SourcePath, true)) {
     if (entry.is_regular_file()) {
       auto ext = entry.path().extension();
       if ((ext == ".cpp" || ext == ".cc" || ext == ".c") && !IsInBuildDir(entry.path())) {
@@ -910,7 +928,7 @@ bool JitCompiler::LinkAll() {
   // Collect all compiled object files in the build directory
   std::string obj_list = "";
   int count = 0;
-  for (auto const& entry : std::filesystem::directory_iterator(m_BuildDir)) {
+  for (const auto &entry : ListEntries(m_BuildDir, false)) {
     if (entry.is_regular_file() && entry.path().extension() == ".o") {
       obj_list += "\"" + entry.path().string() + "\" ";
       count++;
@@ -1016,7 +1034,7 @@ bool JitCompiler::ReportUnresolvedSymbols(const std::filesystem::path &library) 
 
   // Which script needs each one: a lifetime companion stands for the script's header.
   std::unordered_map<std::filesystem::path, std::filesystem::path> objectToFile;
-  for (const auto &entry : std::filesystem::recursive_directory_iterator(m_SourcePath, ec)) {
+  for (const auto &entry : ListEntries(m_SourcePath, true)) {
     if (!entry.is_regular_file() || entry.path().extension() != ".cpp" || IsInBuildDir(entry.path()))
       continue;
     objectToFile[GetObjectPath(entry.path())] = entry.path();

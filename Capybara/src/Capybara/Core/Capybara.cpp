@@ -21,7 +21,12 @@ void RemoveStaleCopies(const std::filesystem::path &original, const std::filesys
     return;
   std::error_code ec;
   const std::string suffix = "_" + original.filename().string();
-  for (const auto &entry : std::filesystem::directory_iterator(original.parent_path(), ec)) {
+  std::vector<std::filesystem::directory_entry> siblings;
+  for (auto it = std::filesystem::directory_iterator(original.parent_path(), ec); !ec && it != std::filesystem::directory_iterator();
+       it.increment(ec))
+    siblings.push_back(*it);
+  ec.clear();
+  for (const auto &entry : siblings) {
     const std::string name = entry.path().filename().string();
     if (name.rfind("temp_", 0) == 0 && name.size() > suffix.size() &&
         name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0 && entry.path() != keep)

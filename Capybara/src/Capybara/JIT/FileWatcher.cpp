@@ -62,11 +62,13 @@ void FileWatcher::AddWatchDir(const std::filesystem::path &dir_path) {
 
 void FileWatcher::AddRecursiveWatches(const std::filesystem::path &base_path) {
   AddWatchDir(base_path);
-  for (auto const &entry :
-       std::filesystem::recursive_directory_iterator(base_path)) {
-    if (std::filesystem::is_directory(entry.path())) {
-      AddWatchDir(entry.path());
-    }
+  // (a folder going away mid-scan is skipped, not thrown)
+  std::error_code ec;
+  for (auto it = std::filesystem::recursive_directory_iterator(base_path, std::filesystem::directory_options::skip_permission_denied, ec);
+       !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+    std::error_code dirError;
+    if (it->is_directory(dirError))
+      AddWatchDir(it->path());
   }
 }
 
