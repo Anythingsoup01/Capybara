@@ -1,4 +1,5 @@
 #include "Capybara/cpch.h"
+#include <algorithm>
 #include <fstream>
 #include <regex>
 #include <sstream>
@@ -797,10 +798,17 @@ std::string JitCompiler::ExtraIncludeFlags(bool quoted) const {
   return flags;
 }
 
+std::string JitCompiler::ExtraLinkFlags() const {
+  std::string flags;
+  for (const std::string &flag : m_ExtraLinkFlags)
+    flags += " \"" + flag + "\"";
+  return flags;
+}
+
 // What the objects were built with: when it changes, they're all rebuilt.
 std::string JitCompiler::FlagsSignature() const {
   return std::string("g++ ") + kCompileFlags + " -I" + m_ExternalIncludePath.string() + ExtraIncludeFlags() + "\nlink " +
-         kLinkFlags + "\n";
+         kLinkFlags + ExtraLinkFlags() + "\n";
 }
 
 bool JitCompiler::CompileSingleFile(const std::filesystem::path &srcPath, const std::filesystem::path &objPath) {
@@ -924,6 +932,7 @@ bool JitCompiler::LinkAll() {
 
   if (!m_ExternalBinaryPath.empty() && !m_ExternalIncludePath.empty())
     cmd += " -Wl,-rpath," + std::filesystem::absolute(m_ExternalBinaryPath).string();
+  cmd += ExtraLinkFlags(); // (after the objects: libraries resolve what they use)
 
   std::error_code ec;
   if (RunAndReport(cmd) != 0 || !ReportUnresolvedSymbols(staged_lib)) {
@@ -966,6 +975,31 @@ bool JitCompiler::ReportUnresolvedSymbols(const std::filesystem::path &library) 
     m_CoreSymbolsTime = coreTime;
   }
 
+  // And what the extra libraries scripts link to provide (a package's -lopenxr_loader): they're
+  // found where the compiler finds them.
+  if (m_ExtraLinkFlags != m_LinkSymbolsFor) {
+    m_LinkSymbols.clear();
+    for (const std::string &flag : m_ExtraLinkFlags) {
+      if (flag.rfind("-l", 0) != 0 || flag.size() < 3)
+        continue;
+      const std::string name = flag.substr(2);
+      if (!std::all_of(name.begin(), name.end(), [](char c) { return std::isalnum((unsigned char)c) || c == '_' || c == '-' || c == '.' || c == '+'; }))
+        continue; // (only plain library names reach the shell)
+      std::string path = Capture("g++ -print-file-name=lib" + name + ".so");
+      while (!path.empty() && (path.back() == '\n' || path.back() == '\r'))
+        path.pop_back();
+      if (path.empty() || !std::filesystem::exists(path, ec))
+        continue;
+      std::istringstream defined(Capture("nm -D --defined-only \"" + path + "\""));
+      for (std::string line; std::getline(defined, line);) {
+        size_t at = line.find_last_of(' ');
+        if (at != std::string::npos)
+          m_LinkSymbols.insert(line.substr(at + 1));
+      }
+    }
+    m_LinkSymbolsFor = m_ExtraLinkFlags;
+  }
+
   // Undefined in the library: system ones are versioned (name@GLIBC_...), weak ones optional.
   std::vector<std::string> missing;
   std::istringstream undefined(Capture("nm -D --undefined-only \"" + library.string() + "\""));
@@ -973,7 +1007,8 @@ bool JitCompiler::ReportUnresolvedSymbols(const std::filesystem::path &library) 
     std::istringstream fields(line);
     std::string type, name;
     fields >> type >> name;
-    if (type == "U" && !name.empty() && name.find('@') == std::string::npos && !m_CoreSymbols.contains(name))
+    if (type == "U" && !name.empty() && name.find('@') == std::string::npos && !m_CoreSymbols.contains(name) &&
+        !m_LinkSymbols.contains(name))
       missing.push_back(name);
   }
   if (missing.empty())

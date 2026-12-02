@@ -1,5 +1,7 @@
 #pragma once
 
+#include <unordered_set>
+
 #include "FileWatcher.h"
 
 #include <functional>
@@ -34,6 +36,8 @@ public:
   // More header directories scripts may include from (beyond the external library's), e.g. an
   // engine's libraries that scripts implement interfaces of.
   void SetExtraIncludeDirectories(const std::vector<std::filesystem::path> &directories) { m_ExtraIncludePaths = directories; }
+  // Added to the link: libraries scripts use ("-lopenxr_loader"), search paths ("-L/opt/x/lib").
+  void SetExtraLinkFlags(const std::vector<std::string> &flags) { m_ExtraLinkFlags = flags; }
 
   void SetBuildDirectory(const std::filesystem::path &buildDir) {
     m_BuildDir = buildDir;
@@ -118,7 +122,11 @@ private:
   std::filesystem::path m_ExternalBinaryPath = "";
   std::filesystem::path m_ExternalIncludePath = "";
   std::vector<std::filesystem::path> m_ExtraIncludePaths;
-  std::string ExtraIncludeFlags(bool quoted = true) const; // " -I\"dir\"" for each extra directory
+  std::vector<std::string> m_ExtraLinkFlags;
+  std::unordered_set<std::string> m_LinkSymbols; // (what the extra libraries define)
+  std::vector<std::string> m_LinkSymbolsFor;
+  std::string ExtraIncludeFlags(bool quoted = true) const;
+  std::string ExtraLinkFlags() const; // " -I\"dir\"" for each extra directory
   std::filesystem::path m_BuildDir = "";
   std::filesystem::path m_SourcePath = "";
   // When each script (source + header) was last compiled successfully, to skip rebuilds

@@ -39,6 +39,8 @@ public:
     m_ExternalBinaryPath = binPath;
     Jit::SetExternalLibrary(binPath, includePath);
   }
+  // Extra link flags for the scripts' library (system libraries they use: "-lopenxr_loader").
+  static void SetExtraLinkFlags(const std::vector<std::string> &flags) { Jit::SetExtraLinkFlags(flags); }
   // Header directories scripts may include from besides the external library's.
   static void SetExtraIncludeDirectories(const std::vector<std::filesystem::path> &directories) {
     Jit::SetExtraIncludeDirectories(directories);

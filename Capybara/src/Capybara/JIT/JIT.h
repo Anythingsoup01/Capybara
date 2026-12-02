@@ -47,6 +47,10 @@ public:
     m_Compiler.SetExternalLibrary(binaryPath, includePath);
   }
 
+  static void SetExtraLinkFlags(const std::vector<std::string> &flags) {
+    WaitForCompile();
+    m_Compiler.SetExtraLinkFlags(flags);
+  }
   static void SetExtraIncludeDirectories(const std::vector<std::filesystem::path> &directories) {
     WaitForCompile();
     m_Compiler.SetExtraIncludeDirectories(directories);
