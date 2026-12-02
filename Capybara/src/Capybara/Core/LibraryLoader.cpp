@@ -373,8 +373,16 @@ ClassLayoutInfo LibraryLoader::ParseClassDie(Dwarf_Die class_die) const {
       Dwarf_Half child_tag = 0;
       if (dwarf_tag(current, &child_tag, &error) == DW_DLV_OK) {
         if (child_tag == DW_TAG_member) {
-          MemberInfo member = ParseMemberDie(current, isStruct);
-          info.Members.push_back(member);
+          // A static data member (DWARF 4 lists it as a member, a declaration with external
+          // linkage and no offset) isn't part of an instance: taken as one, it would be read at
+          // offset 0 of every object (a std::string read out of the vtable pointer).
+          Dwarf_Bool isExternal = 0, isDeclaration = 0;
+          dwarf_hasattr(current, DW_AT_external, &isExternal, &error);
+          dwarf_hasattr(current, DW_AT_declaration, &isDeclaration, &error);
+          if (!isExternal && !isDeclaration) {
+            MemberInfo member = ParseMemberDie(current, isStruct);
+            info.Members.push_back(member);
+          }
         } else if (child_tag == DW_TAG_inheritance) {
           BaseClassInfo baseInfo{};
 
