@@ -149,8 +149,14 @@ void LibraryLoader::ParseAllElfSymbols() {
         free(res);
       }
 
-      // Swapped to demangled or name due to C standard names retaining no dema
-      if (!IsUserDefined(demangled) || !IsUserDefined(name))
+      // The library's own symbols only. Judged by the function's own name (what's before its
+      // parameters): a parameter of a standard type ("Browser::Navigate(std::__cxx11::
+      // basic_string<...> const&)", or "__cxx11" in its mangled name) doesn't make a script's
+      // method a system one, and dropping it left every method taking a std::string uncallable.
+      // A name that doesn't demangle (C, the CapyLifetime_* functions) is judged as it is.
+      const std::string_view own = demangled.empty() ? std::string_view(name)
+                                                     : std::string_view(demangled).substr(0, demangled.find('('));
+      if (!IsUserDefined(own))
         continue;
 
       if (symbols.find(demangled) != symbols.end())
