@@ -511,7 +511,11 @@ bool JitCompiler::ProcessChanges(const std::vector<FileChangeEvent> &changes) {
       continue;
     std::filesystem::path objPath = GetObjectPath(change.Path);
 
-    if (change.type == FileChangeEvent::Deleted) {
+    // Reported deleted but there again (a folder replaced: its files' deletions are seen, the
+    // new folder's arrival isn't, file by file): a change, not a removal.
+    std::error_code existsError;
+    const bool deletedButBack = change.type == FileChangeEvent::Deleted && std::filesystem::exists(change.Path, existsError);
+    if (change.type == FileChangeEvent::Deleted && !deletedButBack) {
       std::error_code ec;
       std::filesystem::remove(objPath, ec);
       std::filesystem::remove(LifetimeObjectPath(change.Path), ec);
@@ -524,7 +528,7 @@ bool JitCompiler::ProcessChanges(const std::vector<FileChangeEvent> &changes) {
       }
 
       // A save that changed nothing (or an event for a file already compiled) is skipped.
-      if (change.type == FileChangeEvent::Modified) {
+      if (change.type == FileChangeEvent::Modified || deletedButBack) {
         auto compiled = m_CompiledWriteTimes.find(change.Path);
         if (compiled != m_CompiledWriteTimes.end() && compiled->second == ScriptWriteTime(change.Path) &&
             std::filesystem::exists(objPath))
