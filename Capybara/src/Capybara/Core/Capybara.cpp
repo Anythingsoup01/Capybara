@@ -7,7 +7,9 @@
 
 #include <dlfcn.h>
 #include <filesystem>
+#ifndef CAPYBARA_NO_LIBRARY_LOADER
 #include <gelf.h>
+#endif
 
 namespace Capybara {
 
@@ -51,9 +53,11 @@ std::filesystem::path UniqueCopy(const std::filesystem::path &original) {
 } // namespace
 
 void Capybara::Init() {
+#ifndef CAPYBARA_NO_LIBRARY_LOADER
   if (elf_version(EV_CURRENT) == EV_NONE) {
     throw std::runtime_error("ELF library failed to initialize! 'EV_NONE'");
   }
+#endif
 }
 
 void Capybara::Shutdown() {

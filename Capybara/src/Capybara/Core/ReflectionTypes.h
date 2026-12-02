@@ -375,10 +375,10 @@ struct CapyObject {
         std::cerr << "Capybara Error: Method '" << methodName
                   << "' not found in class '" << classDef->ClassName << "'!"
                   << std::endl;
-        if constexpr (!std::is_void_v<Ret>) {
+        if constexpr (!std::is_void_v<Ret>)
           return Ret{};
-        }
-        return Ret{};
+        else
+          return; // (void{} is GCC's alone: clang refuses it)
       }
 
       // 1. Prepare libffi argument types and values arrays
@@ -412,7 +412,8 @@ struct CapyObject {
         std::cerr << "Capybara Error: ffi_prep_cif failed!\n";
         if constexpr (!std::is_void_v<Ret>)
           return Ret{};
-        return Ret{};
+        else
+          return;
       }
 
       // 4. Allocate storage for the return value if non-void

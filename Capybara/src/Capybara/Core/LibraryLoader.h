@@ -1,9 +1,23 @@
 #pragma once
 
+#include "ReflectionTypes.h"
+
+#ifdef CAPYBARA_NO_LIBRARY_LOADER
+// Where libelf and libdwarf aren't (Android): no classes are read (LibraryLoaderNone.cpp).
+namespace Capybara {
+class LibraryLoader {
+public:
+  explicit LibraryLoader(const std::filesystem::path &libPath);
+  const std::unordered_map<std::string, ClassLayoutInfo> &GetClasses() const { return m_Classes; }
+
+private:
+  std::unordered_map<std::string, ClassLayoutInfo> m_Classes;
+};
+} // namespace Capybara
+#else
+
 #include <libelf.h>
 #include <libdwarf-2/libdwarf.h>
-
-#include "ReflectionTypes.h"
 
 namespace Capybara {
 
@@ -52,3 +66,4 @@ private:
 };
 
 } // namespace Capybara
+#endif
