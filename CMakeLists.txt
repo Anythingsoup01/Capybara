@@ -7,6 +7,7 @@ Capybara/src/Capybara/JIT/JIT.cpp
 Capybara/src/Capybara/JIT/FileWatcher.cpp
 Capybara/src/Capybara/Core/Capybara.cpp
 Capybara/src/Capybara/Core/ObjectAllocator.cpp
+Capybara/src/Capybara/Core/LayoutFile.cpp
 )
 
 target_precompile_headers(Capybara PUBLIC Capybara/src/Capybara/cpch.h)

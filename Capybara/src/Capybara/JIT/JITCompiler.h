@@ -24,6 +24,19 @@ using DiagnosticCallback = std::function<void(const CompileDiagnostic &)>;
 // What the compiler is doing ("Compiling Player.cpp", "Linking scripts"), e.g. for a loading screen.
 using ProgressCallback = std::function<void(const std::string &)>;
 
+// What compiles and links the scripts. The default is the host's g++, for the program running
+// them. A cross toolchain (another platform's compiler: Android's NDK clang) builds them for
+// another computer: the external library (the script core) is then that platform's build, linked
+// by path with every symbol resolved at link time, and the classes are read from the result on
+// this computer (Capybara::WriteLayouts) since the other one can't.
+struct Toolchain {
+  std::string Compiler = "g++";
+  std::string Nm = "nm";
+  std::vector<std::string> CompileFlags; // besides -std=c++20 -fPIC -gdwarf-4 (--target=..., -O2)
+  std::vector<std::string> LinkFlags;    // besides -shared -Wl,-Bsymbolic
+  bool Cross = false;
+};
+
 class JitCompiler {
 public:
   JitCompiler() = default;
@@ -38,6 +51,9 @@ public:
   void SetExtraIncludeDirectories(const std::vector<std::filesystem::path> &directories) { m_ExtraIncludePaths = directories; }
   // Added to the link: libraries scripts use ("-lopenxr_loader"), search paths ("-L/opt/x/lib").
   void SetExtraLinkFlags(const std::vector<std::string> &flags) { m_ExtraLinkFlags = flags; }
+
+  void SetToolchain(const Toolchain &toolchain) { m_Toolchain = toolchain; }
+  const Toolchain &GetToolchain() const { return m_Toolchain; }
 
   void SetBuildDirectory(const std::filesystem::path &buildDir) {
     m_BuildDir = buildDir;
@@ -119,6 +135,10 @@ private:
   void BeginBatch();
 
 private:
+  std::string CompileFlags() const; // the toolchain's, for every compile
+  std::string LinkFlags() const;
+
+  Toolchain m_Toolchain;
   std::filesystem::path m_ExternalBinaryPath = "";
   std::filesystem::path m_ExternalIncludePath = "";
   std::vector<std::filesystem::path> m_ExtraIncludePaths;

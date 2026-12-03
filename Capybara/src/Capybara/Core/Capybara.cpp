@@ -1,5 +1,6 @@
 #include <algorithm>
 #include "Capybara.h"
+#include "LayoutFile.h"
 #include "LibraryLoader.h"
 #include "ObjectAllocator.h"
 
@@ -76,16 +77,19 @@ void Capybara::LoadExternalLibrary() {
   if (m_ExternalLibraryHandle && !ec && writeTime == m_ExternalWriteTime)
     return;
   UnloadExternalLibrary();
-  RemoveStaleCopies(m_ExternalBinaryPath, {});
-
-  std::filesystem::path tempLibPath = UniqueCopy(m_ExternalBinaryPath);
+  std::filesystem::path tempLibPath = m_ExternalBinaryPath;
+  if (!m_LoadInPlace) {
+    RemoveStaleCopies(m_ExternalBinaryPath, {});
+    tempLibPath = UniqueCopy(m_ExternalBinaryPath);
+  }
   m_ExternalLibraryHandle = dlopen(tempLibPath.c_str(), RTLD_NOW | RTLD_GLOBAL);
   if (!m_ExternalLibraryHandle) {
     const char *err = dlerror();
-    std::filesystem::remove(tempLibPath, ec);
+    if (!m_LoadInPlace)
+      std::filesystem::remove(tempLibPath, ec);
     throw std::runtime_error(err ? err : "Unknown dlopen error");
   }
-  m_TempExternalLibPath = tempLibPath;
+  m_TempExternalLibPath = m_LoadInPlace ? std::filesystem::path() : tempLibPath;
   m_ExternalWriteTime = writeTime;
 
   // dlsym returns a pointer TO the global function pointer variable in the .so
@@ -138,47 +142,78 @@ bool Capybara::LoadLibrary(const std::filesystem::path &libPath, bool compile) {
   return LoadBuilt(libPath);
 }
 
-bool Capybara::LoadPrebuilt(const std::filesystem::path &libPath) {
+bool Capybara::LoadPrebuilt(const std::filesystem::path &libPath, const std::filesystem::path &layoutsPath) {
   UnloadLibrary();
+  m_LoadInPlace = true;
   try {
     LoadExternalLibrary();
   } catch (const std::exception &e) {
     std::cerr << "Capybara: couldn't load the script core: " << e.what() << "\n";
     return false;
   }
-  return LoadBuilt(libPath);
+  return LoadBuilt(libPath, layoutsPath, /*inPlace*/ true);
 }
 
-bool Capybara::LoadBuilt(const std::filesystem::path &libPath) {
-  if (!std::filesystem::exists(libPath))
+bool Capybara::WriteLayouts(const std::filesystem::path &libPath, const std::filesystem::path &layoutsPath,
+                            std::string &error) {
+#ifdef CAPYBARA_NO_LIBRARY_LOADER
+  error = "this platform can't read a library's classes";
+  return false;
+#else
+  try {
+    elf_version(EV_CURRENT); // (as Init does: WriteLayouts needs no Init)
+    LibraryLoader loader(libPath);
+    return LayoutFile::Write(layoutsPath, loader.GetClasses(), error);
+  } catch (const std::exception &e) {
+    error = std::string("couldn't read the classes of ") + libPath.string() + ": " + e.what();
+    return false;
+  }
+#endif
+}
+
+bool Capybara::LoadBuilt(const std::filesystem::path &libPath, const std::filesystem::path &layoutsPath, bool inPlace) {
+  // (A bare name, in place: the system's loader finds it, in its own library path.)
+  const bool byName = inPlace && !libPath.has_parent_path();
+  if (!byName && !std::filesystem::exists(libPath))
     return false;
 
-  RemoveStaleCopies(libPath, {});
-  // Load a unique temporary copy, so the JIT can rewrite the original meanwhile.
-  std::filesystem::path tempLibPath;
-  try {
-    tempLibPath = UniqueCopy(libPath);
-  } catch (const std::exception &e) {
-    std::cerr << "Capybara: couldn't copy " << libPath << ": " << e.what() << "\n";
-    return false;
+  // Load a unique temporary copy, so the JIT can rewrite the original meanwhile (not a prebuilt
+  // library: nothing rewrites it).
+  std::filesystem::path tempLibPath = libPath;
+  if (!inPlace) {
+    RemoveStaleCopies(libPath, {});
+    try {
+      tempLibPath = UniqueCopy(libPath);
+    } catch (const std::exception &e) {
+      std::cerr << "Capybara: couldn't copy " << libPath << ": " << e.what() << "\n";
+      return false;
+    }
   }
   m_LibraryHandle = dlopen(tempLibPath.c_str(), RTLD_NOW);
   if (!m_LibraryHandle) {
     const char *err = dlerror();
     std::cerr << "Capybara: couldn't load the scripts: " << (err ? err : "dlopen returned null") << "\n";
     std::error_code ec;
-    std::filesystem::remove(tempLibPath, ec);
+    if (!inPlace)
+      std::filesystem::remove(tempLibPath, ec);
     return false;
   }
-  m_TempLibraryPath = tempLibPath;
+  m_TempLibraryPath = inPlace ? std::filesystem::path() : tempLibPath;
   ++m_Generation;
 
   // Reflect over the copy that was loaded: the original may already be a newer build.
   Jit::ReportProgress("Reading script types");
   try {
-    LibraryLoader loader(tempLibPath);
-
-    const auto &rawClasses = loader.GetClasses();
+    std::unordered_map<std::string, ClassLayoutInfo> fromFile;
+    std::unique_ptr<LibraryLoader> loader;
+    if (!layoutsPath.empty()) {
+      std::string error;
+      if (!LayoutFile::Read(layoutsPath, fromFile, error))
+        throw std::runtime_error(error);
+    } else {
+      loader = std::make_unique<LibraryLoader>(tempLibPath);
+    }
+    const auto &rawClasses = loader ? loader->GetClasses() : fromFile;
     for (const auto &[className, layout] : rawClasses) {
       auto capyObj = ObjectAllocator::CreateCapyObject(m_LibraryHandle, layout);
       m_LoadedClasses[className] = capyObj;

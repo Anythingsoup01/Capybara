@@ -30,7 +30,15 @@ public:
   static bool LoadLibrary(const std::filesystem::path &libPath, bool compile = true);
   // A library built ahead of time (a shipped game): loaded as it is, with no sources, compiler
   // or file watcher. The script core (SetExternalLibrary) is loaded first, as for LoadLibrary.
-  static bool LoadPrebuilt(const std::filesystem::path &libPath);
+  // `layoutsPath`: its classes from that file (WriteLayouts) instead of its debug information
+  // (the only way where there's no libelf or libdwarf: Android). A prebuilt library and its
+  // script core are loaded where they are, not from copies (they don't change while loaded, and
+  // Android loads code only from the app's own library folder).
+  static bool LoadPrebuilt(const std::filesystem::path &libPath, const std::filesystem::path &layoutsPath = {});
+  // Reads a built library's classes (any architecture: a library built for another computer
+  // too) into a layouts file, for LoadPrebuilt there. Not where there's no LibraryLoader.
+  static bool WriteLayouts(const std::filesystem::path &libPath, const std::filesystem::path &layoutsPath,
+                           std::string &error);
   // Loads the library as built (no compile: the hot-reload compile has just made it).
   static bool ReloadLibrary(const std::filesystem::path &libPath);
   static void UnloadLibrary();
@@ -56,7 +64,9 @@ public:
   static uint64_t GetGeneration() { return m_Generation; }
 
 private:
-  static bool LoadBuilt(const std::filesystem::path &libPath); // (the load itself, once it's built)
+  // (the load itself, once it's built)
+  static bool LoadBuilt(const std::filesystem::path &libPath, const std::filesystem::path &layoutsPath = {},
+                        bool inPlace = false);
   static void LoadExternalLibrary();
   static void UnloadExternalLibrary();
 
@@ -69,6 +79,7 @@ private:
   static inline std::filesystem::path m_TempExternalLibPath;
   static inline std::filesystem::path m_TempLibraryPath;
   static inline void *m_ExternalLibraryHandle = nullptr;
+  static inline bool m_LoadInPlace = false; // (LoadPrebuilt: no temporary copies)
   static inline std::filesystem::file_time_type m_ExternalWriteTime{};
   static inline uint64_t m_Generation = 0;
   static inline std::unordered_map<std::string, std::shared_ptr<CapyObject>> m_LoadedClasses;

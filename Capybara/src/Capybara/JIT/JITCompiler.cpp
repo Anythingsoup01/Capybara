@@ -576,7 +576,17 @@ std::filesystem::path JitCompiler::GetObjectPath(const std::filesystem::path &sr
   return m_BuildDir / flat_name;
 }
 
+// Not a script: anything in the build directory, or in a hidden folder of the sources' (".capy"
+// and ".cache": another compiler's build directory and generated files, caches).
 bool JitCompiler::IsInBuildDir(const std::filesystem::path &path) const {
+  if (!m_SourcePath.empty()) {
+    const std::filesystem::path rel =
+        std::filesystem::absolute(path).lexically_normal().lexically_relative(std::filesystem::absolute(m_SourcePath).lexically_normal());
+    if (!rel.empty() && *rel.begin() != "..")
+      for (auto part = rel.begin(); part != rel.end() && std::next(part) != rel.end(); ++part)
+        if (part->string().starts_with("."))
+          return true;
+  }
   if (m_BuildDir.empty())
     return false;
   const std::string build = std::filesystem::absolute(m_BuildDir).lexically_normal().string();
@@ -813,6 +823,25 @@ static const char *kCompileFlags = "-std=c++20 -fPIC -gdwarf-4 -fno-gnu-unique";
 // camera's constructor over a script's 8-byte Camera field, corrupting the heap.
 static const char *kLinkFlags = "-Wl,-Bsymbolic";
 
+// A cross toolchain: clang (no -fno-gnu-unique, which is GCC's), with every class's debug
+// information in full (clang otherwise leaves out what it expects another object to carry, and
+// the classes are read from it), plus the platform's own flags.
+std::string JitCompiler::CompileFlags() const {
+  std::string flags = m_Toolchain.Cross ? "-std=c++20 -fPIC -gdwarf-4 -fstandalone-debug" : kCompileFlags;
+  for (const std::string &flag : m_Toolchain.CompileFlags)
+    flags += " \"" + flag + "\"";
+  return flags;
+}
+
+std::string JitCompiler::LinkFlags() const {
+  std::string flags = kLinkFlags;
+  if (m_Toolchain.Cross)
+    flags += " -Wl,--no-undefined"; // (every symbol resolves here: the script core is linked)
+  for (const std::string &flag : m_Toolchain.LinkFlags)
+    flags += " \"" + flag + "\"";
+  return flags;
+}
+
 std::string JitCompiler::ExtraIncludeFlags(bool quoted) const {
   std::string flags;
   for (const auto &dir : m_ExtraIncludePaths)
@@ -829,13 +858,13 @@ std::string JitCompiler::ExtraLinkFlags() const {
 
 // What the objects were built with: when it changes, they're all rebuilt.
 std::string JitCompiler::FlagsSignature() const {
-  return std::string("g++ ") + kCompileFlags + " -I" + m_ExternalIncludePath.string() + ExtraIncludeFlags() + "\nlink " +
-         kLinkFlags + ExtraLinkFlags() + "\n";
+  return m_Toolchain.Compiler + " " + CompileFlags() + " -I" + m_ExternalIncludePath.string() + ExtraIncludeFlags() +
+         "\nlink " + LinkFlags() + ExtraLinkFlags() + "\n";
 }
 
 bool JitCompiler::CompileSingleFile(const std::filesystem::path &srcPath, const std::filesystem::path &objPath) {
   // -MMD -MF: the headers it includes, so the next open knows what it depends on.
-  std::string cmd = "g++ -c \"" + srcPath.string() + "\" -o \"" + objPath.string() + "\" " + kCompileFlags +
+  std::string cmd = m_Toolchain.Compiler + " -c \"" + srcPath.string() + "\" -o \"" + objPath.string() + "\" " + CompileFlags() +
                     " -MMD -MF \"" + objPath.string() + ".d\"";
 
   if (!m_ExternalBinaryPath.empty() && !m_ExternalIncludePath.empty())
@@ -888,6 +917,8 @@ int JitCompiler::CleanupOrphanBinaries() {
 }
 
 void JitCompiler::GenerateCompileCommands() {
+  if (m_Toolchain.Cross)
+    return; // (the editor's, for its code completion, describe the host's compiles)
   std::filesystem::path json_path = m_SourcePath / "compile_commands.json";
   std::ofstream json_file(json_path);
   if (!json_file.is_open()) {
@@ -950,14 +981,20 @@ bool JitCompiler::LinkAll() {
   const std::filesystem::path staged_lib = m_BuildDir / "CapyRuntimeLib.staged";
 
   // Link command: g++ -shared -o libscript_hotload.so [objects] [script_core]
-  std::string cmd = "g++ -shared " + std::string(kLinkFlags) + " -o \"" + staged_lib.string() + "\" " + obj_list;
+  std::string cmd = m_Toolchain.Compiler + " -shared " + LinkFlags() + " -o \"" + staged_lib.string() + "\" " + obj_list;
 
-  if (!m_ExternalBinaryPath.empty() && !m_ExternalIncludePath.empty())
+  if (m_Toolchain.Cross) {
+    // The platform's script core, by path: the library needs it by name (it's beside it there).
+    if (!m_ExternalBinaryPath.empty())
+      cmd += " \"" + std::filesystem::absolute(m_ExternalBinaryPath).string() + "\"";
+  } else if (!m_ExternalBinaryPath.empty() && !m_ExternalIncludePath.empty()) {
     cmd += " -Wl,-rpath," + std::filesystem::absolute(m_ExternalBinaryPath).string();
+  }
   cmd += ExtraLinkFlags(); // (after the objects: libraries resolve what they use)
 
   std::error_code ec;
-  if (RunAndReport(cmd) != 0 || !ReportUnresolvedSymbols(staged_lib)) {
+  // (Cross: --no-undefined has the linker report what's missing, with where it's used.)
+  if (RunAndReport(cmd) != 0 || (!m_Toolchain.Cross && !ReportUnresolvedSymbols(staged_lib))) {
     std::filesystem::remove(staged_lib, ec);
     return false;
   }
@@ -988,7 +1025,7 @@ bool JitCompiler::ReportUnresolvedSymbols(const std::filesystem::path &library) 
   const auto coreTime = std::filesystem::last_write_time(m_ExternalBinaryPath, ec);
   if (!m_ExternalBinaryPath.empty() && (ec || coreTime != m_CoreSymbolsTime)) {
     m_CoreSymbols.clear();
-    std::istringstream defined(Capture("nm -D --defined-only \"" + m_ExternalBinaryPath.string() + "\""));
+    std::istringstream defined(Capture(m_Toolchain.Nm + " -D --defined-only \"" + m_ExternalBinaryPath.string() + "\""));
     for (std::string line; std::getline(defined, line);) {
       size_t name = line.find_last_of(' ');
       if (name != std::string::npos)
@@ -1007,12 +1044,12 @@ bool JitCompiler::ReportUnresolvedSymbols(const std::filesystem::path &library) 
       const std::string name = flag.substr(2);
       if (!std::all_of(name.begin(), name.end(), [](char c) { return std::isalnum((unsigned char)c) || c == '_' || c == '-' || c == '.' || c == '+'; }))
         continue; // (only plain library names reach the shell)
-      std::string path = Capture("g++ -print-file-name=lib" + name + ".so");
+      std::string path = Capture(m_Toolchain.Compiler + " -print-file-name=lib" + name + ".so");
       while (!path.empty() && (path.back() == '\n' || path.back() == '\r'))
         path.pop_back();
       if (path.empty() || !std::filesystem::exists(path, ec))
         continue;
-      std::istringstream defined(Capture("nm -D --defined-only \"" + path + "\""));
+      std::istringstream defined(Capture(m_Toolchain.Nm + " -D --defined-only \"" + path + "\""));
       for (std::string line; std::getline(defined, line);) {
         size_t at = line.find_last_of(' ');
         if (at != std::string::npos)
@@ -1024,7 +1061,7 @@ bool JitCompiler::ReportUnresolvedSymbols(const std::filesystem::path &library) 
 
   // Undefined in the library: system ones are versioned (name@GLIBC_...), weak ones optional.
   std::vector<std::string> missing;
-  std::istringstream undefined(Capture("nm -D --undefined-only \"" + library.string() + "\""));
+  std::istringstream undefined(Capture(m_Toolchain.Nm + " -D --undefined-only \"" + library.string() + "\""));
   for (std::string line; std::getline(undefined, line);) {
     std::istringstream fields(line);
     std::string type, name;
@@ -1068,7 +1105,7 @@ bool JitCompiler::ReportUnresolvedSymbols(const std::filesystem::path &library) 
     for (const auto &[object, file] : objectToFile) {
       if (!std::filesystem::exists(object, ec))
         continue;
-      if (Capture("nm -u \"" + object.string() + "\"").find(symbol) == std::string::npos)
+      if (Capture(m_Toolchain.Nm + " -u \"" + object.string() + "\"").find(symbol) == std::string::npos)
         continue;
       diagnostic.File = file;
       // the declaring line: in the header (or the source itself)
